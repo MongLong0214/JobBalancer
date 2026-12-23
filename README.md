@@ -36,6 +36,42 @@ verified against its seeded issue and milestone acceptance criteria.
 
 ## Benchmark (macOS, Node 20+, clang)
 
+The bundled workloads also require Swift 5.9+ with XCTest, Python 3 with NumPy,
+and FFmpeg with lavfi, testsrc2 and libx264. Install them on PATH before running.
+The benchmark checks tools before scheduling and downloads nothing.
+
+```sh
+npm run bench -- --policy fixed --batch bench/mixed.json --out bench/results/fixed.json
+npm run bench -- --core-limits --out bench/results/limits.json
+```
+
+`bench/mixed.json` starts one build alone, then mixes simultaneous arrivals
+and staggered jobs. The initial sizes target roughly ten minutes on 12 cores.
+Calibrate `size` in `bench/workloads.js` using only fixed runs or the core-limit
+sweep. Keep the same sizes and offsets when comparing policies.
+
+For built-in jobs, specify only `id`, `kind` and `arrivalMs`. Each gets a fresh
+directory. The runner generates sources before timing begins.
+
+| Kind | Timed work and share |
+| --- | --- |
+| `swift-build` | Build the generated package with `-j N` |
+| `swift-test` | Build from scratch with `-j N` and run XCTest with `--parallel --num-workers N` |
+| `numeric` | Multiply seeded NumPy matrices with `OMP_NUM_THREADS` and `OPENBLAS_NUM_THREADS` set to N |
+| `serial` | Run a single-threaded Python integer loop without a share |
+| `encode` | Generate testsrc2 frames and encode H.264 with `-threads N`, discarding the output |
+
+Swift scratch, package and module caches are private to each job. The sweep
+runs one job at a time at 1, 2, 4, 8 and all available cores. It repeats the
+serial control unchanged. The table shows seconds and actual average cores.
+JSON records `limit`, requested `cores` (null for serial), `runMs`, and
+`averageCores` (process-tree CPU milliseconds divided by elapsed milliseconds).
+Check the reported NumPy BLAS backend and compare the numeric rows. Some
+backends ignore the thread settings, so measured usage can exceed the request
+or stay flat across limits.
+
+### Custom batches
+
 Run `npm run bench -- --policy fixed --batch batch.json --out bench/results/run.json` with optional `--memory-limit-bytes N` (0 disables the limit).
 Example batch: `{"jobs":[{"id":"a","kind":"demo","arrivalMs":0,"argv":["node","-v"],"share":"none"}]}`. Scored runs require a clean checkout. Set top-level `"scored":false` for local trials.
 Use `"share":{"argument":"-j{cores}"}` to append one argument or `"share":{"environment":"THREADS"}` to set a variable. Jobs may include `expectedPeakBytes`.
@@ -43,7 +79,7 @@ Each job starts in its own empty `BENCH_BUILD_DIR` with a fresh per-run `JOBBALA
 
 ## Verification
 
-These commands verify the bootstrap scaffold only; they do not verify the planned features.
+These tests cover the scaffold and benchmark runner. Timing the workloads requires the commands above.
 They are declared in `.agent-control-plane/project.json`; this list is a copy for
 readers, and the manifest is the contract.
 

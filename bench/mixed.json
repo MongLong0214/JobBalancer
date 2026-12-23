@@ -1,0 +1,22 @@
+{
+  "jobs": [
+    { "id": "solo", "kind": "swift-build", "arrivalMs": 0 },
+    { "id": "video1", "kind": "encode", "arrivalMs": 90000 },
+    { "id": "matrix1", "kind": "numeric", "arrivalMs": 90000 },
+    { "id": "serial1", "kind": "serial", "arrivalMs": 95000 },
+    { "id": "suite1", "kind": "swift-test", "arrivalMs": 100000 },
+    { "id": "build1", "kind": "swift-build", "arrivalMs": 105000 },
+    { "id": "matrix2", "kind": "numeric", "arrivalMs": 190000 },
+    { "id": "suite2", "kind": "swift-test", "arrivalMs": 270000 },
+    { "id": "video2", "kind": "encode", "arrivalMs": 270000 },
+    { "id": "build2", "kind": "swift-build", "arrivalMs": 275000 },
+    { "id": "serial2", "kind": "serial", "arrivalMs": 280000 },
+    { "id": "matrix3", "kind": "numeric", "arrivalMs": 285000 },
+    { "id": "video3", "kind": "encode", "arrivalMs": 370000 },
+    { "id": "suite3", "kind": "swift-test", "arrivalMs": 450000 },
+    { "id": "matrix4", "kind": "numeric", "arrivalMs": 450000 },
+    { "id": "serial3", "kind": "serial", "arrivalMs": 455000 },
+    { "id": "build3", "kind": "swift-build", "arrivalMs": 460000 },
+    { "id": "video4", "kind": "encode", "arrivalMs": 540000 }
+  ]
+}

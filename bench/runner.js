@@ -5,6 +5,7 @@ import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { macMeter } from "./mac.js";
 import { policyFor } from "./policy.js";
+import { generate, kinds, preflight, workload } from "./workloads.js";
 
 function checkout(scored) {
   const git = (...args) => execFileSync("git", args, {
@@ -25,17 +26,20 @@ function validShare(share) {
     /^[A-Za-z_][A-Za-z0-9_]*$/.test(share.environment);
 }
 
-function validate({ jobs, scored = true }) {
+export function validate({ jobs, scored = true }) {
   if (!Array.isArray(jobs) || !jobs.length || typeof scored !== "boolean")
     throw new Error("Expected a nonempty jobs array and optional boolean scored");
   const ids = new Set();
   const label = value => typeof value === "string" && /^[\w-]+$/.test(value);
   for (const job of jobs) {
+    const validCommand = job?.argv === undefined
+      ? kinds.includes(job?.kind) && job.share === undefined
+      : Array.isArray(job.argv) && job.argv[0] &&
+        job.argv.every(arg => typeof arg === "string" && !arg.includes("\0")) &&
+        validShare(job.share);
     if (!label(job?.id) || ids.has(job.id) || !label(job.kind) ||
         !Number.isSafeInteger(job.arrivalMs) || job.arrivalMs < 0 ||
-        !Array.isArray(job.argv) || !job.argv[0] ||
-        !job.argv.every(arg => typeof arg === "string" && !arg.includes("\0")) ||
-        !validShare(job.share) || (job.expectedPeakBytes !== undefined &&
+        !validCommand || (job.expectedPeakBytes !== undefined &&
           (!Number.isSafeInteger(job.expectedPeakBytes) || job.expectedPeakBytes < 0)))
       throw new Error("Invalid job or duplicate id at index " + ids.size);
     ids.add(job.id);
@@ -43,8 +47,9 @@ function validate({ jobs, scored = true }) {
 }
 
 function command(job, cores, state, cwd) {
-  const argv = [...job.argv];
   const env = { ...process.env, JOBBALANCER_STATE_DIR: state, BENCH_BUILD_DIR: cwd };
+  if (!job.argv) return { argv: workload(job.kind, cores, cwd, env), cwd, env };
+  const argv = [...job.argv];
   if (job.share.argument) argv.push(job.share.argument.replaceAll("{cores}", String(cores)));
   if (job.share.environment) env[job.share.environment] = String(cores);
   return { argv, cwd, env };
@@ -63,6 +68,7 @@ async function schedule(jobs, meter, decide, state, builds, memoryLimitBytes) {
   function launch(job, cores) {
     const started = elapsed();
     const result = { id: job.id, kind: job.kind, cores, waitMs: started - job.arrivalMs };
+    if (job.limit !== undefined && !job.argv) result.limit = job.limit;
     results.push(result);
     const cmd = command(job, cores, state, builds.get(job.id));
     const done = Promise.resolve().then(() => meter.execute(cmd, memoryLimitBytes)).then(reading => {
@@ -105,7 +111,7 @@ async function schedule(jobs, meter, decide, state, builds, memoryLimitBytes) {
   const completionMs = elapsed();
   const cpuMs = results.reduce((sum, job) => sum + job.cpuMs, 0);
   return {
-    completionMs, cpuMs, cpuUse: cpuMs / (completionMs * machine.cores),
+    completionMs, cpuMs, machineCores: machine.cores, cpuUse: cpuMs / (completionMs * machine.cores),
     swapGrowthBytes: Math.max(0, meter.swapBytes() - initialSwap), jobs: results,
   };
 }
@@ -117,17 +123,41 @@ export async function run({ policy, batch, out, memoryLimitBytes = 0 }, prepare 
     throw new Error("Expected a nonnegative integer memory limit in bytes");
   const input = JSON.parse(await readFile(batch, "utf8"));
   validate(input);
-  const scored = input.scored ?? true;
+  return runBatch(input.jobs, input.scored ?? true, policy, decide, out, memoryLimitBytes, prepare);
+}
+
+export async function coreLimits(out, prepare = macMeter, check = preflight) {
+  if (!out) throw new Error("Specify --out <file>");
+  const jobs = kinds.flatMap(kind => [1, 2, 4, 8, "all"].map(limit => ({
+    id: `${kind}-${limit}`, kind, arrivalMs: 0, limit,
+  })));
+  function alone({ machine, running, waiting }) {
+    if (running.length || !waiting.length) return [];
+    const { id, share, limit } = waiting[0];
+    return [{ id, cores: share === "none" ? null : limit === "all" ? machine.cores : limit }];
+  }
+  return runBatch(jobs, false, "core-limits", alone, out, 0, prepare, check);
+}
+
+async function runBatch(jobs, scored, policy, decide, out, memoryLimitBytes, prepare, check = preflight) {
   const commit = checkout(scored);
   const root = await mkdtemp(join(tmpdir(), "jobbalancer-bench-"));
   try {
     const state = join(root, "state");
     await mkdir(state);
+    const blas = check(jobs, root);
     const builds = new Map();
-    for (const job of input.jobs) builds.set(job.id, await mkdtemp(join(root, "build-")));
+    for (const job of jobs) {
+      const cwd = await mkdtemp(join(root, "build-"));
+      builds.set(job.id, cwd);
+      if (!job.argv) {
+        job.share = job.kind === "serial" ? "none" : "start";
+        await generate(job.kind, cwd);
+      }
+    }
     const meter = await prepare(root);
-    const stats = await schedule(input.jobs, meter, decide, state, builds, memoryLimitBytes);
-    const result = { policy, commit, scored, memoryLimitBytes, ...stats };
+    const stats = await schedule(jobs, meter, decide, state, builds, memoryLimitBytes);
+    const result = { policy, commit, scored, memoryLimitBytes, blas, ...stats };
     await mkdir(dirname(out), { recursive: true });
     await writeFile(out, JSON.stringify(result, null, 2) + "\n");
     return result;
