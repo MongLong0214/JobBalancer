@@ -105,6 +105,67 @@ test("records failures and kills, keeps scheduling, isolates jobs and runs", asy
   }
 });
 
+function detached(script, delayMs = 0, beforeSpawn = "") {
+  return [process.execPath, "-e", `
+    ${beforeSpawn}
+    const child = require("node:child_process").spawn(process.execPath,
+      ["-e", ${JSON.stringify(script)}], { detached: true, stdio: "ignore" });
+    child.unref();
+    if (${delayMs}) setTimeout(() => process.exit(0), ${delayMs});
+    else process.exit(0);
+  `];
+}
+
+for (const delayMs of [0, 500]) {
+  test(`macOS follows detached CPU work when the root exits after ${delayMs} ms`,
+    { skip: process.platform !== "darwin", timeout: 30000 }, async t => {
+      const cpu = job("detached");
+      cpu.argv = detached(`
+        while (process.cpuUsage().user < 2000000) {
+          for (let i = 0; i < 100000; ++i) {}
+        }
+      `, delayMs);
+      const { jobs: [result] } = await run(await fixture(t, [cpu]));
+      assert.equal(result.exitCode, 0);
+      assert(result.runMs >= 1900, `ran for ${result.runMs} ms`);
+      assert(result.cpuMs >= 1900 && result.cpuMs < 3000, `CPU ${result.cpuMs} ms`);
+    });
+}
+
+test("macOS adds waited CPU exactly once to detached CPU",
+  { skip: process.platform !== "darwin", timeout: 30000 }, async t => {
+    const cpu = job("mixed");
+    const work = `
+      const start = process.cpuUsage();
+      for (;;) {
+        const { user, system } = process.cpuUsage(start);
+        if (user + system >= 1000000) break;
+      }
+    `;
+    cpu.argv = detached(work, 0, `
+      require("node:child_process").execFileSync(process.execPath,
+        ["-e", ${JSON.stringify(work)}]);
+    `);
+    const { jobs: [result] } = await run(await fixture(t, [cpu]));
+    assert.equal(result.exitCode, 0);
+    assert(result.cpuMs >= 1900 && result.cpuMs < 2900, `CPU ${result.cpuMs} ms`);
+  });
+
+test("macOS enforces the memory limit after the root exits",
+  { skip: process.platform !== "darwin", timeout: 30000 }, async t => {
+    const hog = job("orphan");
+    hog.argv = detached(`
+      setTimeout(() => { global.data = Buffer.alloc(256 * 1024 * 1024, 1); }, 300);
+      setTimeout(() => {}, 10000);
+    `);
+    const memoryLimitBytes = 192 * 1024 * 1024;
+    const { jobs: [result] } = await run({ ...await fixture(t, [hog]), memoryLimitBytes });
+    assert.equal(result.exitCode, 0);
+    assert(result.peakFootprintBytes > memoryLimitBytes);
+    assert(result.memoryKill);
+    assert(result.runMs < 10000);
+  });
+
 test("macOS measures exited child CPU and kills a detached memory hog",
   { skip: process.platform !== "darwin", timeout: 30000 }, async t => {
     const cpu = job("cpu");
