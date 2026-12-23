@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm } from "node:fs/promises";
 import { availableParallelism, tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -38,7 +38,12 @@ test("build and test generate identical packages and Python inputs repeat", asyn
   }
   const pkg = await sources("swift-build");
   assert.match(pkg["Package.swift"], /testTarget/);
-  assert.match(pkg["Tests/KernelTests/KernelTests.swift"], /XCTAssertEqual/);
+  assert.match(pkg["Package.swift"], /platforms: \[\.macOS\(\.v14\)\]/);
+  const tests = pkg["Tests/KernelTests/KernelTests.swift"];
+  assert.match(tests, /import Testing/);
+  assert.match(tests, /@Test func testBlock0/);
+  assert.match(tests, /#expect\(Block0\.step0\(x\) == expected\)/);
+  assert.doesNotMatch(tests, /XCTest/);
   assert.deepEqual(pkg, await sources("swift-test"));
   for (const kind of ["numeric", "serial"]) {
     const first = await sources(kind);
@@ -62,11 +67,46 @@ test("preflight identifies missing tools even for later arrivals", () => {
   assert.throws(() => preflight([...jobs, { argv: ["missing-bench-tool-42"] }], "."), /missing-bench-tool-42/);
 });
 
+test("only swift-test needs Testing.framework under the selected developer directory", async t => {
+  const root = await directory(t);
+  const frameworks = join(root, "Library/Developer/Frameworks");
+  const exec = (tool, args) => {
+    if (tool !== "xcode-select") return "";
+    assert.deepEqual(args, ["-p"]);
+    return root + "\n";
+  };
+  const jobs = [{ kind: "swift-build" }];
+  preflight(jobs, root, exec);
+  jobs.push({ kind: "swift-test" });
+  assert.throws(() => preflight(jobs, root, exec), /Testing\.framework/);
+  await mkdir(join(frameworks, "Testing.framework"), { recursive: true });
+  assert.equal(preflight(jobs, root, exec).frameworks, frameworks);
+});
+
+test("a filtered sweep preflights only selected kinds and clamps negative outside load", async t => {
+  const out = join(await directory(t), "limits.json");
+  const meter = {
+    busyMs: () => 500,
+    swapBytes: () => 0,
+    execute: () => ({ cpuMs: 3, exitCode: 0 }),
+  };
+  const result = await coreLimits(out, ["serial"], () => meter, jobs => {
+    assert(jobs.every(job => job.kind === "serial"));
+    return {};
+  });
+  assert.deepEqual(result.jobs.map(job => job.limit), [1, 2, 4, 8, "all"]);
+  assert(result.jobs.every(job => job.outsideCores === 0));
+  await assert.rejects(coreLimits(out, ["unknown"]), /--kinds/);
+  await assert.rejects(coreLimits(out, ["serial", "serial"]), /--kinds/);
+});
+
 test("core sweep runs in isolation, passes limits and retains actual CPU usage", async t => {
   const out = join(await directory(t), "limits.json");
   const commands = [];
   let busy = false;
+  let machineMs = 200;
   const meter = {
+    busyMs: () => machineMs,
     swapBytes: () => 0,
     async execute(cmd) {
       assert(!busy);
@@ -74,11 +114,15 @@ test("core sweep runs in isolation, passes limits and retains actual CPU usage",
       commands.push(cmd);
       await new Promise(resolve => setImmediate(resolve));
       busy = false;
+      machineMs += 12;
       return { cpuMs: 7, exitCode: 0, signal: null, memoryKill: false };
     },
   };
-  await coreLimits(out, () => meter, () => "accelerate");
-  const result = JSON.parse(await readFile(out));
+  const frameworks = "/Mock Developer/Library/Developer/Frameworks";
+  await coreLimits(out, undefined, () => meter, () => ({ blas: "accelerate", frameworks }));
+  const raw = await readFile(out, "utf8");
+  assert(!raw.includes(frameworks));
+  const result = JSON.parse(raw);
   assert.equal(result.blas, "accelerate");
   assert.equal(new Set(commands.map(cmd => cmd.cwd)).size, commands.length);
   for (const kind of kinds) {
@@ -88,13 +132,21 @@ test("core sweep runs in isolation, passes limits and retains actual CPU usage",
     const { argv, env, cwd } = commands[i];
     const n = String(job.limit === "all" ? availableParallelism() : job.limit);
     assert.equal(job.averageCores, 7 / job.runMs);
+    assert.equal(job.outsideCores, 5 / job.runMs);
     if (job.kind.startsWith("swift-")) {
       assert.deepEqual(argv.slice(0, 4), ["swift", job.kind.slice(6), "-j", n]);
       assert.equal(argv[argv.indexOf("--scratch-path") + 1], join(cwd, "scratch"));
       assert.equal(env.CLANG_MODULE_CACHE_PATH, join(cwd, "clang-cache"));
       assert.equal(env.SWIFTPM_MODULECACHE_OVERRIDE, join(cwd, "swift-cache"));
-      if (job.kind === "swift-test")
-        assert.deepEqual(argv.slice(-3), ["--parallel", "--num-workers", n]);
+      if (job.kind === "swift-test") {
+        assert(!argv.includes("--num-workers"));
+        assert.deepEqual(argv.slice(argv.indexOf("--disable-xctest")), [
+          "--disable-xctest", "--enable-swift-testing", "--parallel",
+          "-Xswiftc", "-F", "-Xswiftc", frameworks,
+          "-Xlinker", "-F", "-Xlinker", frameworks,
+          "-Xlinker", "-rpath", "-Xlinker", frameworks,
+        ]);
+      }
     } else if (job.kind === "numeric") {
       assert.equal(env.OMP_NUM_THREADS, n);
       assert.equal(env.OPENBLAS_NUM_THREADS, n);

@@ -1,5 +1,5 @@
 import { execFileSync, spawn } from "node:child_process";
-import { constants } from "node:os";
+import { constants, cpus } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -10,6 +10,8 @@ export function macMeter(root) {
   const source = fileURLToPath(new URL("./meter.c", import.meta.url));
   execFileSync("/usr/bin/clang", ["-O2", source, "-o", helper]);
   return {
+    busyMs: () => cpus().reduce((sum, { times }) =>
+      sum + times.user + times.nice + times.sys + times.irq, 0),
     swapBytes: () => Number(execFileSync(helper, ["swap"], { encoding: "utf8" })),
     async execute({ argv, cwd, env }, limit) {
       const child = spawn(helper, [String(limit), ...argv], {

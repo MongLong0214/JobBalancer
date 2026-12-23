@@ -1,11 +1,11 @@
 import { execFileSync } from "node:child_process";
-import { accessSync, constants, statSync } from "node:fs";
+import { accessSync, constants, existsSync, statSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
 import { delimiter, isAbsolute, join } from "node:path";
 
 export const kinds = ["swift-build", "swift-test", "numeric", "serial", "encode"];
 const size = {
-  files: 80, functions: 150, testIterations: 8_000_000,
+  files: 80, functions: 150, testIterations: 10_000,
   dimension: 3072, products: 120, serialIterations: 500_000_000,
   video: "1920x1080", frames: 3600,
 };
@@ -52,7 +52,16 @@ export function preflight(jobs, cwd, exec = execFileSync) {
   }
   if (required.has("swift-build") || required.has("swift-test")) check("swiftc", ["--version"]);
   if (required.has("swift-build")) check("swift", ["build", "--help"]);
-  if (required.has("swift-test")) check("swift", ["test", "--help"]);
+  let frameworks;
+  if (required.has("swift-test")) {
+    check("swift", ["test", "--help"]);
+    const developer = check("xcode-select", ["-p"]);
+    frameworks = [join(developer, "Library/Developer/Frameworks"),
+      join(developer, "Platforms/MacOSX.platform/Developer/Library/Frameworks")]
+      .find(dir => existsSync(join(dir, "Testing.framework")));
+    if (!frameworks)
+      throw new Error("swift-test requires Testing.framework in the selected Command Line Tools or Xcode");
+  }
   if (required.has("encode")) {
     if (!/\blibx264\b/.test(check("ffmpeg", ["-hide_banner", "-encoders"])))
       throw new Error("ffmpeg requires the libx264 encoder");
@@ -60,7 +69,8 @@ export function preflight(jobs, cwd, exec = execFileSync) {
       throw new Error("ffmpeg requires the testsrc2 filter");
   }
   if (required.has("serial") || required.has("numeric")) check("python3", ["--version"]);
-  if (required.has("numeric")) return check("python3", ["-B", "-c", probe], "python3 with NumPy");
+  const blas = required.has("numeric") ? check("python3", ["-B", "-c", probe], "python3 with NumPy") : undefined;
+  return { blas, frameworks };
 }
 
 export async function generate(kind, cwd) {
@@ -85,12 +95,12 @@ print(value)
   await mkdir(join(cwd, "Tests", "KernelTests"), { recursive: true });
   await write("Package.swift", `// swift-tools-version: 5.9
 import PackageDescription
-let package = Package(name: "Kernel", targets: [
+let package = Package(name: "Kernel", platforms: [.macOS(.v14)], targets: [
     .target(name: "Kernel"),
     .testTarget(name: "KernelTests", dependencies: ["Kernel"])
 ])
 `);
-  let tests = "import XCTest\nimport Kernel\nfinal class KernelTests: XCTestCase {\n";
+  let tests = "import Testing\nimport Kernel\nstruct KernelTests {\n";
   for (let i = 0; i < size.files; i++) {
     const functions = Array.from({ length: size.functions }, (_, j) =>
       `    public static func step${j}(_ x: UInt32) -> UInt32 {
@@ -98,18 +108,19 @@ let package = Package(name: "Kernel", targets: [
         return y ^ (y >> 16)
     }`).join("\n");
     await write(`Sources/Kernel/Block${i}.swift`, `public enum Block${i} {\n${functions}\n}\n`);
-    tests += `    func testBlock${i}() {
+    tests += `    @Test func testBlock${i}() {
         var x: UInt32 = 1
         for _ in 0..<${size.testIterations} { x = Block${i}.step0(x) }
         let y = x &* 1664525 &+ ${1013904223 + i}
-        XCTAssertEqual(Block${i}.step0(x), y ^ (y >> 16))
+        let expected = y ^ (y >> 16)
+        #expect(Block${i}.step0(x) == expected)
     }
 `;
   }
   await write("Tests/KernelTests/KernelTests.swift", tests + "}\n");
 }
 
-export function workload(kind, cores, cwd, env) {
+export function workload(kind, cores, cwd, env, frameworks) {
   const n = String(cores);
   switch (kind) {
     case "swift-build":
@@ -122,7 +133,10 @@ export function workload(kind, cores, cwd, env) {
         "--scratch-path", join(cwd, "scratch"), "--cache-path", join(cwd, "cache"),
         "--manifest-cache", "local", "-Xswiftc", "-module-cache-path",
         "-Xswiftc", env.SWIFTPM_MODULECACHE_OVERRIDE,
-        ...(testing ? ["--parallel", "--num-workers", n] : [])];
+        ...(testing ? ["--disable-xctest", "--enable-swift-testing", "--parallel",
+          "-Xswiftc", "-F", "-Xswiftc", frameworks,
+          "-Xlinker", "-F", "-Xlinker", frameworks,
+          "-Xlinker", "-rpath", "-Xlinker", frameworks] : [])];
     }
     case "numeric":
       env.OMP_NUM_THREADS = env.OPENBLAS_NUM_THREADS = n;

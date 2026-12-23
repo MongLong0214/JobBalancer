@@ -8,20 +8,25 @@ try {
       batch: { type: "string" },
       out: { type: "string" },
       "core-limits": { type: "boolean" },
+      kinds: { type: "string" },
       "memory-limit-bytes": { type: "string" },
     },
   });
   if (values["core-limits"] && (values.batch || values.policy !== "fixed" || values["memory-limit-bytes"]))
-    throw new Error("Use --core-limits with --out only");
-  const result = values["core-limits"] ? await coreLimits(values.out) : await run({
+    throw new Error("Use --core-limits with --out and optional --kinds");
+  if (!values["core-limits"] && values.kinds !== undefined)
+    throw new Error("--kinds requires --core-limits");
+  const result = values["core-limits"] ? await coreLimits(values.out, values.kinds?.split(",")) : await run({
     ...values,
     memoryLimitBytes: Number(values["memory-limit-bytes"] ?? 0),
   });
   if (values["core-limits"]) {
-    console.log(`NumPy BLAS: ${result.blas} | all = ${result.machineCores} cores`);
+    if (result.blas) console.log(`NumPy BLAS: ${result.blas}`);
+    console.log(`all = ${result.machineCores} cores`);
     console.table(result.jobs.map(job => ({
       kind: job.kind, limit: job.limit, requested: job.cores ?? "none",
       seconds: (job.runMs / 1000).toFixed(3), averageCores: job.averageCores.toFixed(3),
+      outsideCores: job.outsideCores.toFixed(3),
       status: job.memoryKill ? "killed" : job.signal ?? job.exitCode,
     })));
   }

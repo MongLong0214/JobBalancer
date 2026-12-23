@@ -36,13 +36,16 @@ verified against its seeded issue and milestone acceptance criteria.
 
 ## Benchmark (macOS, Node 20+, clang)
 
-The bundled workloads also require Swift 5.9+ with XCTest, Python 3 with NumPy,
-and FFmpeg with lavfi, testsrc2 and libx264. Install them on PATH before running.
-The benchmark checks tools before scheduling and downloads nothing.
+The Swift workloads target macOS 14+. For `swift-test`, use Command Line Tools
+with Swift Testing (Swift 6.2.4 works without Xcode). The runner checks for
+`Testing.framework` under the developer directory selected by `xcode-select -p`.
+The other workloads use Python 3 with NumPy and FFmpeg with lavfi, testsrc2
+and libx264. The runner checks the selected tools before scheduling and downloads nothing.
 
 ```sh
 npm run bench -- --policy fixed --batch bench/mixed.json --out bench/results/fixed.json
 npm run bench -- --core-limits --out bench/results/limits.json
+npm run bench -- --core-limits --kinds swift-test,serial --out bench/results/retry.json
 ```
 
 `bench/mixed.json` starts one build alone, then mixes simultaneous arrivals
@@ -56,19 +59,27 @@ directory. The runner generates sources before timing begins.
 | Kind | Timed work and share |
 | --- | --- |
 | `swift-build` | Build the generated package with `-j N` |
-| `swift-test` | Build from scratch with `-j N` and run XCTest with `--parallel --num-workers N` |
+| `swift-test` | Build from scratch with `-j N` and run Swift Testing with `--parallel`. Only the build follows the share. |
 | `numeric` | Multiply seeded NumPy matrices with `OMP_NUM_THREADS` and `OPENBLAS_NUM_THREADS` set to N |
 | `serial` | Run a single-threaded Python integer loop without a share |
 | `encode` | Generate testsrc2 frames and encode H.264 with `-threads N`, discarding the output |
 
 Swift scratch, package and module caches are private to each job. The sweep
 runs one job at a time at 1, 2, 4, 8 and all available cores. It repeats the
-serial control unchanged. The table shows seconds and actual average cores.
+serial control unchanged. Use `--kinds swift-test` for one kind or a comma-separated
+list for several. The table shows seconds, actual average cores and outside cores.
 JSON records `limit`, requested `cores` (null for serial), `runMs`, and
 `averageCores` (process-tree CPU milliseconds divided by elapsed milliseconds).
 Check the reported NumPy BLAS backend and compare the numeric rows. Some
 backends ignore the thread settings, so measured usage can exceed the request
 or stay flat across limits.
+
+`outsideCores` estimates how many cores other work used on average. For each
+isolated job, the runner subtracts job CPU time from the increase in machine-wide
+busy CPU time, divides by elapsed time and clamps the result to zero or above.
+Every run also records this value over the full batch, subtracting all jobs'
+CPU time. Overlapping jobs omit the per-job field because their CPU totals
+cannot be split across the overlap. Use the run value for those jobs.
 
 ### Custom batches
 

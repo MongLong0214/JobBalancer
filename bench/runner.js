@@ -48,11 +48,15 @@ export function validate({ jobs, scored = true }) {
 
 function command(job, cores, state, cwd) {
   const env = { ...process.env, JOBBALANCER_STATE_DIR: state, BENCH_BUILD_DIR: cwd };
-  if (!job.argv) return { argv: workload(job.kind, cores, cwd, env), cwd, env };
+  if (!job.argv) return { argv: workload(job.kind, cores, cwd, env, job.frameworks), cwd, env };
   const argv = [...job.argv];
   if (job.share.argument) argv.push(job.share.argument.replaceAll("{cores}", String(cores)));
   if (job.share.environment) env[job.share.environment] = String(cores);
   return { argv, cwd, env };
+}
+
+function outsideCores(before, after, cpuMs, elapsedMs) {
+  return elapsedMs > 0 ? Math.max(0, after - before - cpuMs) / elapsedMs : 0;
 }
 
 async function schedule(jobs, meter, decide, state, builds, memoryLimitBytes) {
@@ -62,18 +66,23 @@ async function schedule(jobs, meter, decide, state, builds, memoryLimitBytes) {
   const active = new Map();
   const results = [];
   const initialSwap = meter.swapBytes();
+  const initialBusy = meter.busyMs();
   const start = performance.now();
   const elapsed = () => performance.now() - start;
 
   function launch(job, cores) {
+    const busy = active.size === 0 ? meter.busyMs() : undefined;
     const started = elapsed();
     const result = { id: job.id, kind: job.kind, cores, waitMs: started - job.arrivalMs };
     if (job.limit !== undefined && !job.argv) result.limit = job.limit;
-    results.push(result);
+    const launched = results.push(result);
     const cmd = command(job, cores, state, builds.get(job.id));
     const done = Promise.resolve().then(() => meter.execute(cmd, memoryLimitBytes)).then(reading => {
       const runMs = elapsed() - started;
       const { cpuMs, peakFootprintBytes, exitCode, signal, memoryKill } = reading;
+      // A peer may have started and finished before this job returned.
+      if (busy !== undefined && results.length === launched)
+        result.outsideCores = outsideCores(busy, meter.busyMs(), cpuMs, runMs);
       Object.assign(result, {
         runMs, cpuMs, averageCores: runMs ? cpuMs / runMs : 0,
         peakFootprintBytes, exitCode, signal, memoryKill: memoryKill || signal === "SIGKILL",
@@ -109,9 +118,11 @@ async function schedule(jobs, meter, decide, state, builds, memoryLimitBytes) {
     }
   }
   const completionMs = elapsed();
+  const finalBusy = meter.busyMs();
   const cpuMs = results.reduce((sum, job) => sum + job.cpuMs, 0);
   return {
     completionMs, cpuMs, machineCores: machine.cores, cpuUse: cpuMs / (completionMs * machine.cores),
+    outsideCores: outsideCores(initialBusy, finalBusy, cpuMs, completionMs),
     swapGrowthBytes: Math.max(0, meter.swapBytes() - initialSwap), jobs: results,
   };
 }
@@ -126,9 +137,11 @@ export async function run({ policy, batch, out, memoryLimitBytes = 0 }, prepare 
   return runBatch(input.jobs, input.scored ?? true, policy, decide, out, memoryLimitBytes, prepare);
 }
 
-export async function coreLimits(out, prepare = macMeter, check = preflight) {
+export async function coreLimits(out, selected = kinds, prepare = macMeter, check = preflight) {
   if (!out) throw new Error("Specify --out <file>");
-  const jobs = kinds.flatMap(kind => [1, 2, 4, 8, "all"].map(limit => ({
+  if (!selected.length || selected.some(kind => !kinds.includes(kind)) || new Set(selected).size !== selected.length)
+    throw new Error("Specify distinct --kinds from " + kinds.join(","));
+  const jobs = selected.flatMap(kind => [1, 2, 4, 8, "all"].map(limit => ({
     id: `${kind}-${limit}`, kind, arrivalMs: 0, limit,
   })));
   function alone({ machine, running, waiting }) {
@@ -145,12 +158,13 @@ async function runBatch(jobs, scored, policy, decide, out, memoryLimitBytes, pre
   try {
     const state = join(root, "state");
     await mkdir(state);
-    const blas = check(jobs, root);
+    const { blas, frameworks } = check(jobs, root);
     const builds = new Map();
     for (const job of jobs) {
       const cwd = await mkdtemp(join(root, "build-"));
       builds.set(job.id, cwd);
       if (!job.argv) {
+        if (job.kind === "swift-test") job.frameworks = frameworks;
         job.share = job.kind === "serial" ? "none" : "start";
         await generate(job.kind, cwd);
       }

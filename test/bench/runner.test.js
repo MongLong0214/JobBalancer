@@ -59,6 +59,7 @@ test("records failures and kills, keeps scheduling, isolates jobs and runs", asy
   const prepare = () => {
     let swap = 10;
     return {
+      busyMs: () => 100,
       swapBytes: () => swap += 5,
       async execute({ argv, cwd, env }, limit) {
         assert.equal(limit, 100);
@@ -87,6 +88,7 @@ test("records failures and kills, keeps scheduling, isolates jobs and runs", asy
     assert.match(result.commit, /^[0-9a-f]{40}$/);
     assert.equal(result.policy, "fixed");
     assert.equal(result.cpuMs, 15);
+    assert.equal(result.outsideCores, 0);
     assert(result.cpuUse > 0);
     assert(result.completionMs >= 5);
     assert.equal(result.swapGrowthBytes, 5);
@@ -103,6 +105,18 @@ test("records failures and kills, keeps scheduling, isolates jobs and runs", asy
     assert.equal(states.size, i);
     assert.equal(builds.size, i * 5);
   }
+});
+
+test("overlapping jobs subtract both CPU totals from machine busy time once", async t => {
+  const options = await fixture(t, [job("a"), job("b")]);
+  const readings = [1000, 1000, 1090];
+  const result = await run(options, () => ({
+    busyMs: () => readings.shift(),
+    swapBytes: () => 0,
+    execute: () => ({ cpuMs: 30, exitCode: 0 }),
+  }));
+  assert.equal(result.outsideCores, 30 / result.completionMs);
+  for (const row of result.jobs) assert(!("outsideCores" in row));
 });
 
 function detached(script, delayMs = 0, beforeSpawn = "") {
