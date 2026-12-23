@@ -1,0 +1,130 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { fixed, policyFor } from "../../bench/policy.js";
+import { run } from "../../bench/runner.js";
+
+function job(id, share = "none", arrivalMs = 0) {
+  return { id, kind: "demo", share, arrivalMs, argv: [process.execPath, "-v"] };
+}
+
+async function fixture(t, jobs) {
+  const dir = await mkdtemp(join(tmpdir(), "bench-test-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const batch = join(dir, "batch.json");
+  await writeFile(batch, JSON.stringify({ scored: false, jobs }));
+  return { policy: "fixed", batch, out: join(dir, "result.json") };
+}
+
+test("fixed selects the first four and only refills free slots", () => {
+  const waiting = ["a", "b", "c", "d", "e"].map(id => job(id, { argument: "-j{cores}" }));
+  assert.equal(policyFor("fixed"), fixed);
+  assert.deepEqual(fixed({ running: [], waiting }),
+    ["a", "b", "c", "d"].map(id => ({ id, cores: 4 })));
+  assert.deepEqual(fixed({ running: waiting.slice(0, 3), waiting: waiting.slice(3) }),
+    [{ id: "d", cores: 4 }]);
+  assert.deepEqual(fixed({ running: waiting.slice(0, 4), waiting: [waiting[4]] }), []);
+});
+
+test("CLI explains why dynamic cannot run", () => {
+  const child = spawnSync(process.execPath, ["bench/cli.js", "--policy", "dynamic"],
+    { encoding: "utf8" });
+  assert.equal(child.status, 1);
+  assert.match(child.stderr, /dynamic policy is not implemented/);
+});
+
+test("macOS CLI writes results before returning failure",
+  { skip: process.platform !== "darwin" }, async t => {
+    const fail = { ...job("failure"), argv: [process.execPath, "-e", "process.exit(7)"] };
+    const { batch, out } = await fixture(t, [fail, job("success")]);
+    const child = spawnSync(process.execPath, [
+      "bench/cli.js", "--policy", "fixed", "--batch", batch, "--out", out,
+    ], { encoding: "utf8" });
+    assert.equal(child.status, 1, child.stderr);
+    const result = JSON.parse(await readFile(out, "utf8"));
+    assert.deepEqual(result.jobs.map(j => j.exitCode), [7, 0]);
+  });
+
+test("records failures and kills, keeps scheduling, isolates jobs and runs", async t => {
+  const options = await fixture(t, [
+    job("later", "none", 5), job("fail", { argument: "-j{cores}" }),
+    job("limit", { environment: "BENCH_TEST_THREADS" }),
+    { ...job("external"), argv: [process.execPath, "--version"] }, job("ok"),
+  ]);
+  options.memoryLimitBytes = 100;
+  const states = new Set(), builds = new Set();
+  const prepare = () => {
+    let swap = 10;
+    return {
+      swapBytes: () => swap += 5,
+      async execute({ argv, cwd, env }, limit) {
+        assert.equal(limit, 100);
+        assert.equal(cwd, env.BENCH_BUILD_DIR);
+        assert(!builds.has(cwd));
+        builds.add(cwd);
+        states.add(env.JOBBALANCER_STATE_DIR);
+        assert.deepEqual(await readdir(cwd), []);
+        assert.deepEqual(await readdir(env.JOBBALANCER_STATE_DIR), []);
+        const base = { cpuMs: 3, peakFootprintBytes: 40, exitCode: 0, signal: null, memoryKill: false };
+        if (argv.at(-1) === "-j4") return { ...base, exitCode: 7 };
+        if (argv.at(-1) === "--version") return { ...base, exitCode: null, signal: "SIGKILL" };
+        assert.deepEqual(argv, [process.execPath, "-v"]);
+        if (env.BENCH_TEST_THREADS === "4")
+          return { ...base, peakFootprintBytes: 101, memoryKill: true, exitCode: null, signal: "SIGKILL" };
+        return base;
+      },
+    };
+  };
+  for (let i = 1; i <= 2; i++) {
+    await run(options, prepare);
+    const raw = await readFile(options.out, "utf8");
+    assert(!raw.includes(process.execPath));
+    assert(!raw.includes(tmpdir()));
+    const result = JSON.parse(raw);
+    assert.match(result.commit, /^[0-9a-f]{40}$/);
+    assert.equal(result.policy, "fixed");
+    assert.equal(result.cpuMs, 15);
+    assert(result.cpuUse > 0);
+    assert(result.completionMs >= 5);
+    assert.equal(result.swapGrowthBytes, 5);
+    assert.deepEqual(result.jobs.map(j => j.id), ["fail", "limit", "external", "ok", "later"]);
+    assert.deepEqual(result.jobs.map(j => j.cores), [4, 4, null, null, null]);
+    assert.equal(result.jobs[0].exitCode, 7);
+    assert.equal(result.jobs[1].peakFootprintBytes, 101);
+    assert.deepEqual(result.jobs.map(j => j.memoryKill), [false, true, true, false, false]);
+    for (const j of result.jobs) {
+      assert.equal(j.kind, "demo");
+      assert(j.waitMs >= 0 && j.runMs > 0);
+      assert.equal(j.averageCores, 3 / j.runMs);
+    }
+    assert.equal(states.size, i);
+    assert.equal(builds.size, i * 5);
+  }
+});
+
+test("macOS measures exited child CPU and kills a detached memory hog",
+  { skip: process.platform !== "darwin", timeout: 30000 }, async t => {
+    const cpu = job("cpu");
+    cpu.argv = [process.execPath, "-e", `
+      require("node:child_process").execFileSync(process.execPath,
+        ["-e", "while (process.cpuUsage().user < 200000) {}"]);
+    `];
+    const hog = job("hog");
+    hog.argv = [process.execPath, "-e", `
+      const child = require("node:child_process").spawn(process.execPath, ["-e",
+        "global.data = Buffer.alloc(256 * 1024 * 1024, 1); setTimeout(() => {}, 10000)"
+      ], { detached: true, stdio: "ignore" });
+    `];
+    const options = await fixture(t, [cpu, hog]);
+    const memoryLimitBytes = 192 * 1024 * 1024;
+    const { jobs } = await run({ ...options, memoryLimitBytes });
+    assert.equal(jobs[0].exitCode, 0);
+    assert(jobs[0].cpuMs >= 190);
+    assert(jobs[1].peakFootprintBytes > memoryLimitBytes);
+    assert.equal(jobs[1].signal, "SIGKILL");
+    assert(jobs[1].memoryKill);
+    assert(jobs[1].runMs < 10000);
+  });

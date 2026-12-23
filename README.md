@@ -34,6 +34,13 @@ Requirements:
 Target features become usable only after the corresponding slice is implemented and
 verified against its seeded issue and milestone acceptance criteria.
 
+## Benchmark (macOS, Node 20+, clang)
+
+Run `npm run bench -- --policy fixed --batch batch.json --out bench/results/run.json` with optional `--memory-limit-bytes N` (0 disables the limit).
+Example batch: `{"jobs":[{"id":"a","kind":"demo","arrivalMs":0,"argv":["node","-v"],"share":"none"}]}`. Scored runs require a clean checkout. Set top-level `"scored":false` for local trials.
+Use `"share":{"argument":"-j{cores}"}` to append one argument or `"share":{"environment":"THREADS"}` to set a variable. Jobs may include `expectedPeakBytes`.
+Each job starts in its own empty `BENCH_BUILD_DIR` with a fresh per-run `JOBBALANCER_STATE_DIR`. Use PATH commands or absolute executable paths and anonymous IDs and kinds (letters, digits, underscores, hyphens).
+
 ## Verification
 
 These commands verify the bootstrap scaffold only; they do not verify the planned features.
