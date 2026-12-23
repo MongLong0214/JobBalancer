@@ -119,6 +119,40 @@ test("overlapping jobs subtract both CPU totals from machine busy time once", as
   for (const row of result.jobs) assert(!("outsideCores" in row));
 });
 
+test("outside samples retain completed CPU and subtract only new work from ongoing jobs", async t => {
+  const options = await fixture(t, [job("long"), job("short")]);
+  let tick;
+  t.mock.method(globalThis, "setInterval", (callback, ms) => {
+    assert.equal(ms, 1000);
+    tick = callback;
+  });
+  let busy = 1000, launched = 0;
+  const result = await run(options, () => ({
+    busyMs: () => busy,
+    swapBytes: () => 0,
+    async execute(cmd, limit, progress) {
+      if (launched++) return { cpuMs: 400, meterMs: 10, exitCode: 0 };
+      progress({ cpuMs: 800, meterMs: 20 });
+      busy += 1020;
+      tick();
+      // The short job starts and finishes before the next tick.
+      await new Promise(resolve => setImmediate(resolve));
+      progress({ cpuMs: 1300, meterMs: 30 });
+      busy += 3920;
+      tick();
+      busy += 310;
+      return { cpuMs: 1600, meterMs: 40, exitCode: 0 };
+    },
+  }));
+  const [first, second, tail] = result.outsideCoresSeries;
+  assert.equal(first.outsideCores, 200 / first.elapsedMs);
+  assert.equal(second.outsideCores, 3000 / (second.elapsedMs - first.elapsedMs));
+  assert.equal(tail.outsideCores, 0);
+  assert.equal(tail.elapsedMs, result.completionMs);
+  assert.equal(result.outsideCores, 3200 / result.completionMs);
+  assert.equal(result.cpuMs, 2000);
+});
+
 function detached(script, delayMs = 0, beforeSpawn = "") {
   return [process.execPath, "-e", `
     ${beforeSpawn}

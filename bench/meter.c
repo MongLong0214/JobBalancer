@@ -108,6 +108,12 @@ static uint64_t micros(struct timeval t) {
     return (uint64_t)t.tv_sec * 1000000 + t.tv_usec;
 }
 
+static double meter_ms(void) {
+    struct rusage ru;
+    if (getrusage(RUSAGE_SELF, &ru)) exit(1);
+    return (micros(ru.ru_utime) + micros(ru.ru_stime)) / 1000.0;
+}
+
 int main(int argc, char **argv) {
     if (argc == 2) {
         struct xsw_usage swap;
@@ -139,9 +145,11 @@ int main(int argc, char **argv) {
     bool killed = false, finished = false;
     int status;
     uint64_t peak = 0, orphanTicks = 0, reaped = 0;
+    uint64_t lastReport = started;
     do {
         if (!finished) track(root, false);
-        uint64_t footprint = 0;
+        uint64_t footprint = 0, liveTicks = 0;
+        bool haveRoot = finished;
         for (size_t i = 0; i < count;) {
             Process p = tree[i];
             struct rusage_info_v2 info;
@@ -152,6 +160,8 @@ int main(int argc, char **argv) {
             }
             children(p.pid);
             footprint += info.ri_phys_footprint;
+            liveTicks += ticks(&info);
+            if (p.pid == root) haveRoot = true;
             if (p.orphanTicks) tree[i].orphanTicks = ticks(&info);
             ++i;
         }
@@ -162,6 +172,13 @@ int main(int argc, char **argv) {
                 struct rusage_info_v2 info;
                 if (current(tree[i], &info)) kill(tree[i].pid, SIGKILL);
             }
+        }
+        // Report before wait4 moves the root's CPU from live to reaped.
+        uint64_t now = mach_absolute_time();
+        if (haveRoot && (now - lastReport) * scale.numer / scale.denom >= 50000000) {
+            double cpu = reaped + (double)(orphanTicks + liveTicks) * scale.numer / scale.denom;
+            dprintf(3, "{\"cpuMs\":%.6f,\"meterMs\":%.6f}\n", cpu / 1e6, meter_ms());
+            lastReport = now;
         }
         if (!finished) {
             // wait4 includes CPU from children the job already waited for,
@@ -188,9 +205,9 @@ int main(int argc, char **argv) {
     } while (!finished || count);
 
     double cpu = reaped + (double)orphanTicks * scale.numer / scale.denom;
-    dprintf(3, "{\"cpuMs\":%.6f,\"peakFootprintBytes\":%" PRIu64
+    dprintf(3, "{\"cpuMs\":%.6f,\"meterMs\":%.6f,\"peakFootprintBytes\":%" PRIu64
             ",\"exitCode\":%d,\"signal\":%d,\"memoryKill\":%s}\n",
-            cpu / 1e6, peak, WIFEXITED(status) ? WEXITSTATUS(status) : 0,
+            cpu / 1e6, meter_ms(), peak, WIFEXITED(status) ? WEXITSTATUS(status) : 0,
             WIFSIGNALED(status) ? WTERMSIG(status) : 0, killed ? "true" : "false");
     return 0;
 }

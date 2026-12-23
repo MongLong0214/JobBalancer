@@ -3,7 +3,7 @@ import { accessSync, constants, existsSync, statSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
 import { delimiter, isAbsolute, join } from "node:path";
 
-export const kinds = ["swift-build", "swift-test", "numeric", "serial", "encode"];
+export const kinds = ["swift-build", "swift-test", "numeric", "serial", "encode", "memory"];
 const size = {
   files: 80, functions: 150, testIterations: 10_000,
   dimension: 3072, products: 120, serialIterations: 500_000_000,
@@ -90,7 +90,7 @@ for _ in range(${size.serialIterations}):
     value = (1664525 * value + 1013904223) & 0xffffffff
 print(value)
 `);
-  if (kind === "encode") return; // FFmpeg synthesizes the input in memory.
+  if (kind === "memory" || kind === "encode") return;
   await mkdir(join(cwd, "Sources", "Kernel"), { recursive: true });
   await mkdir(join(cwd, "Tests", "KernelTests"), { recursive: true });
   await write("Package.swift", `// swift-tools-version: 5.9
@@ -143,6 +143,12 @@ export function workload(kind, cores, cwd, env, frameworks) {
       return ["python3", "-B", "numeric.py"];
     case "serial":
       return ["python3", "-B", "serial.py"];
+    case "memory":
+      return [process.execPath, "-e", `
+        const { randomBytes } = require("node:crypto");
+        const blocks = Array.from({ length: 64 }, () => randomBytes(64 * 1024 * 1024));
+        setTimeout(() => { blocks.length = 0; }, 45000);
+      `];
     case "encode":
       return ["ffmpeg", "-v", "error", "-nostdin", "-f", "lavfi", "-i",
         `testsrc2=size=${size.video}:rate=30`, "-frames:v", String(size.frames),

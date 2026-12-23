@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, readFile, readdir, rm } from "node:fs/promises";
 import { availableParallelism, tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { fixed } from "../../bench/policy.js";
 import { coreLimits, validate } from "../../bench/runner.js";
 import { generate, kinds, preflight, workload } from "../../bench/workloads.js";
 
@@ -23,6 +24,38 @@ test("mixed arrivals include a solo start and simultaneous jobs", async () => {
     { share: "none" }, { argv: [] }, { id: jobs[1].id }]) {
     assert.throws(() => validate({ jobs: [{ ...jobs[0], ...changes }, jobs[1]] }), /Invalid job/);
   }
+});
+
+test("fixed queues both bursts and finishes the mixed batch in 8–12 minutes", async () => {
+  const { jobs } = JSON.parse(await readFile(new URL("../../bench/mixed.json", import.meta.url)));
+  const seconds = { "swift-build": 36, "swift-test": 39, numeric: 76, encode: 62, serial: 66, memory: 45 };
+  const pending = jobs.sort((a, b) => a.arrivalMs - b.arrivalMs);
+  const lastArrival = pending.at(-1).arrivalMs;
+  const waiting = [];
+  let running = [], time = 0, longestWait = 0;
+  let queued = false, laterSolo = false, queuedAgain = false, memoryOverlap = false;
+  while (pending.length || waiting.length || running.length) {
+    while (pending.length && pending[0].arrivalMs <= time) waiting.push(pending.shift());
+    for (const { id } of fixed({ machine: { cores: 12 }, running, waiting, time })) {
+      const job = waiting.shift();
+      assert.equal(id, job.id);
+      longestWait = Math.max(longestWait, time - job.arrivalMs);
+      running.push({ ...job, end: time + seconds[job.kind] * 1000 });
+    }
+    if (waiting.length) {
+      queued = true;
+      if (laterSolo) queuedAgain = true;
+    }
+    if (queued && running.length === 1 && pending.length) laterSolo = true;
+    if (running.filter(job => job.kind === "memory").length >= 2) memoryOverlap = true;
+    time = Math.min(pending[0]?.arrivalMs ?? Infinity, ...running.map(job => job.end));
+    assert(Number.isFinite(time));
+    running = running.filter(job => job.end > time);
+  }
+  assert(memoryOverlap && queuedAgain);
+  assert(longestWait > 0);
+  assert(time >= 480000 && time <= 720000, `finished at ${time} ms`);
+  assert(time - lastArrival > Math.max(...Object.values(seconds)) * 1000);
 });
 
 test("build and test generate identical packages and Python inputs repeat", async t => {
@@ -100,6 +133,21 @@ test("a filtered sweep preflights only selected kinds and clamps negative outsid
   await assert.rejects(coreLimits(out, ["serial", "serial"]), /--kinds/);
 });
 
+test("explicit memory sweep repeats the same command without a share", async t => {
+  const out = join(await directory(t), "memory.json");
+  const result = await coreLimits(out, ["memory"], () => ({
+    busyMs: () => 0,
+    swapBytes: () => 0,
+    execute({ argv }) {
+      assert.deepEqual(argv, workload("memory", 8));
+      assert.equal(argv[0], process.execPath);
+      return { cpuMs: 0, exitCode: 0 };
+    },
+  }));
+  assert.deepEqual(result.jobs.map(job => job.limit), [1, 2, 4, 8, "all"]);
+  assert(result.jobs.every(job => job.cores === null));
+});
+
 test("core sweep runs in isolation, passes limits and retains actual CPU usage", async t => {
   const out = join(await directory(t), "limits.json");
   const commands = [];
@@ -125,7 +173,8 @@ test("core sweep runs in isolation, passes limits and retains actual CPU usage",
   const result = JSON.parse(raw);
   assert.equal(result.blas, "accelerate");
   assert.equal(new Set(commands.map(cmd => cmd.cwd)).size, commands.length);
-  for (const kind of kinds) {
+  assert(!result.jobs.some(job => job.kind === "memory"));
+  for (const kind of kinds.filter(kind => kind !== "memory")) {
     assert.deepEqual(result.jobs.filter(j => j.kind === kind).map(j => j.limit), [1, 2, 4, 8, "all"]);
   }
   for (const [i, job] of result.jobs.entries()) {

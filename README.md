@@ -48,8 +48,12 @@ npm run bench -- --core-limits --out bench/results/limits.json
 npm run bench -- --core-limits --kinds swift-test,serial --out bench/results/retry.json
 ```
 
-`bench/mixed.json` starts one build alone, then mixes simultaneous arrivals
-and staggered jobs. The initial sizes target roughly ten minutes on 12 cores.
+`bench/mixed.json` starts one build alone. Two bursts fill the four fixed
+slots and queue more work, with a solo numeric job between them. On 12 cores
+the fixed simulation predicts a finish at 637 s and a longest wait of 159 s.
+The last jobs arrive at 430 s. The estimate uses the measured four-core times
+of 36 s for builds, 39 s for tests, 76 s for numeric work, 62 s for encoding
+and about 66 s for serial work. It counts only the 45 s hold for memory jobs.
 Calibrate `size` in `bench/workloads.js` using only fixed runs or the core-limit
 sweep. Keep the same sizes and offsets when comparing policies.
 
@@ -62,13 +66,16 @@ directory. The runner generates sources before timing begins.
 | `swift-test` | Build from scratch with `-j N` and run Swift Testing with `--parallel`. Only the build follows the share. |
 | `numeric` | Multiply seeded NumPy matrices with `OMP_NUM_THREADS` and `OPENBLAS_NUM_THREADS` set to N |
 | `serial` | Run a single-threaded Python integer loop without a share |
+| `memory` | Fill 4 GiB with random bytes and hold them for 45 seconds without a share |
 | `encode` | Generate testsrc2 frames and encode H.264 with `-threads N`, discarding the output |
 
 Swift scratch, package and module caches are private to each job. The sweep
 runs one job at a time at 1, 2, 4, 8 and all available cores. It repeats the
-serial control unchanged. Use `--kinds swift-test` for one kind or a comma-separated
-list for several. The table shows seconds, actual average cores and outside cores.
-JSON records `limit`, requested `cores` (null for serial), `runMs`, and
+serial control unchanged. The sweep skips memory unless explicitly selected
+with `--kinds memory` or a comma-separated list such as `--kinds serial,memory`.
+The mixed batch includes four memory jobs, two of which overlap for about
+8 GiB of combined memory use. The table shows seconds, actual average cores and outside cores.
+JSON records `limit`, requested `cores` (null for serial and memory), `runMs`, and
 `averageCores` (process-tree CPU milliseconds divided by elapsed milliseconds).
 Check the reported NumPy BLAS backend and compare the numeric rows. Some
 backends ignore the thread settings, so measured usage can exceed the request
@@ -79,7 +86,16 @@ isolated job, the runner subtracts job CPU time from the increase in machine-wid
 busy CPU time, divides by elapsed time and clamps the result to zero or above.
 Every run also records this value over the full batch, subtracting all jobs'
 CPU time. Overlapping jobs omit the per-job field because their CPU totals
-cannot be split across the overlap. Use the run value for those jobs.
+cannot be split across the overlap.
+
+Every result also includes `outsideCoresSeries`. Each entry gives the interval
+end in `elapsedMs` since the run started and the average `outsideCores` since
+the previous entry (or start). Intervals last about one second, with a final
+partial interval. The runner subtracts its own CPU and each meter's reported
+CPU as well as the jobs' CPU. Live process-tree readings arrive about every
+50 ms. Final readings replace them when jobs exit, including jobs that run
+entirely between samples. Sampling lag can shift CPU across interval boundaries,
+and meter work after the final report can appear as outside use.
 
 ### Custom batches
 

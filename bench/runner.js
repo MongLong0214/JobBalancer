@@ -69,6 +69,20 @@ async function schedule(jobs, meter, decide, state, builds, memoryLimitBytes) {
   const initialBusy = meter.busyMs();
   const start = performance.now();
   const elapsed = () => performance.now() - start;
+  const outsideCoresSeries = [];
+  let ownMs = 0, previousOwn = 0, previousBusy = initialBusy, previousTime = 0;
+
+  function sample() {
+    const elapsedMs = elapsed();
+    const busy = meter.busyMs();
+    outsideCoresSeries.push({
+      elapsedMs,
+      outsideCores: outsideCores(previousBusy, busy, ownMs - previousOwn, elapsedMs - previousTime),
+    });
+    previousTime = elapsedMs;
+    previousBusy = busy;
+    previousOwn = ownMs;
+  }
 
   function launch(job, cores) {
     const busy = active.size === 0 ? meter.busyMs() : undefined;
@@ -77,12 +91,20 @@ async function schedule(jobs, meter, decide, state, builds, memoryLimitBytes) {
     if (job.limit !== undefined && !job.argv) result.limit = job.limit;
     const launched = results.push(result);
     const cmd = command(job, cores, state, builds.get(job.id));
-    const done = Promise.resolve().then(() => meter.execute(cmd, memoryLimitBytes)).then(reading => {
+    // Replace this job's cumulative reading, retaining its final CPU after exit.
+    let accounted = 0;
+    function progress({ cpuMs, meterMs = 0 }) {
+      const total = cpuMs + meterMs;
+      ownMs += total - accounted;
+      accounted = total;
+    }
+    const done = Promise.resolve().then(() => meter.execute(cmd, memoryLimitBytes, progress)).then(reading => {
+      progress(reading);
       const runMs = elapsed() - started;
       const { cpuMs, peakFootprintBytes, exitCode, signal, memoryKill } = reading;
       // A peer may have started and finished before this job returned.
       if (busy !== undefined && results.length === launched)
-        result.outsideCores = outsideCores(busy, meter.busyMs(), cpuMs, runMs);
+        result.outsideCores = outsideCores(busy, meter.busyMs(), accounted, runMs);
       Object.assign(result, {
         runMs, cpuMs, averageCores: runMs ? cpuMs / runMs : 0,
         peakFootprintBytes, exitCode, signal, memoryKill: memoryKill || signal === "SIGKILL",
@@ -92,37 +114,43 @@ async function schedule(jobs, meter, decide, state, builds, memoryLimitBytes) {
     active.set(job.id, { job: { ...job, cores, started }, done });
   }
 
-  while (pending.length || waiting.length || active.size) {
-    const time = elapsed();
-    while (pending.length && pending[0].arrivalMs <= time) waiting.push(pending.shift());
-    const running = Array.from(active.values(), entry => entry.job);
-    for (const { id, cores } of decide({ machine, running, waiting, time })) {
-      const index = waiting.findIndex(job => job.id === id);
-      if (index < 0) throw new Error("Policy selected a job that is not waiting");
-      launch(waiting.splice(index, 1)[0], cores);
+  const interval = setInterval(sample, 1000);
+  try {
+    while (pending.length || waiting.length || active.size) {
+      const time = elapsed();
+      while (pending.length && pending[0].arrivalMs <= time) waiting.push(pending.shift());
+      const running = Array.from(active.values(), entry => entry.job);
+      for (const { id, cores } of decide({ machine, running, waiting, time })) {
+        const index = waiting.findIndex(job => job.id === id);
+        if (index < 0) throw new Error("Policy selected a job that is not waiting");
+        launch(waiting.splice(index, 1)[0], cores);
+      }
+      const events = Array.from(active.values(), entry => entry.done);
+      const timer = new AbortController();
+      if (pending.length) {
+        const ms = Math.min(2 ** 31 - 1, Math.ceil(pending[0].arrivalMs - elapsed()));
+        events.push(delay(ms, null, { signal: timer.signal }));
+      }
+      if (!events.length) throw new Error("Policy made no progress");
+      try {
+        await Promise.race(events);
+      } catch (error) {
+        await Promise.allSettled(Array.from(active.values(), entry => entry.done));
+        throw error;
+      } finally {
+        timer.abort();
+      }
     }
-    const events = Array.from(active.values(), entry => entry.done);
-    const timer = new AbortController();
-    if (pending.length) {
-      const ms = Math.min(2 ** 31 - 1, Math.ceil(pending[0].arrivalMs - elapsed()));
-      events.push(delay(ms, null, { signal: timer.signal }));
-    }
-    if (!events.length) throw new Error("Policy made no progress");
-    try {
-      await Promise.race(events);
-    } catch (error) {
-      await Promise.allSettled(Array.from(active.values(), entry => entry.done));
-      throw error;
-    } finally {
-      timer.abort();
-    }
+  } finally {
+    clearInterval(interval);
   }
-  const completionMs = elapsed();
-  const finalBusy = meter.busyMs();
+  sample();
+  const completionMs = previousTime;
   const cpuMs = results.reduce((sum, job) => sum + job.cpuMs, 0);
   return {
     completionMs, cpuMs, machineCores: machine.cores, cpuUse: cpuMs / (completionMs * machine.cores),
-    outsideCores: outsideCores(initialBusy, finalBusy, cpuMs, completionMs),
+    outsideCores: outsideCores(initialBusy, previousBusy, ownMs, completionMs),
+    outsideCoresSeries,
     swapGrowthBytes: Math.max(0, meter.swapBytes() - initialSwap), jobs: results,
   };
 }
@@ -137,7 +165,7 @@ export async function run({ policy, batch, out, memoryLimitBytes = 0 }, prepare 
   return runBatch(input.jobs, input.scored ?? true, policy, decide, out, memoryLimitBytes, prepare);
 }
 
-export async function coreLimits(out, selected = kinds, prepare = macMeter, check = preflight) {
+export async function coreLimits(out, selected = kinds.filter(kind => kind !== "memory"), prepare = macMeter, check = preflight) {
   if (!out) throw new Error("Specify --out <file>");
   if (!selected.length || selected.some(kind => !kinds.includes(kind)) || new Set(selected).size !== selected.length)
     throw new Error("Specify distinct --kinds from " + kinds.join(","));
@@ -165,7 +193,7 @@ async function runBatch(jobs, scored, policy, decide, out, memoryLimitBytes, pre
       builds.set(job.id, cwd);
       if (!job.argv) {
         if (job.kind === "swift-test") job.frameworks = frameworks;
-        job.share = job.kind === "serial" ? "none" : "start";
+        job.share = job.kind === "serial" || job.kind === "memory" ? "none" : "start";
         await generate(job.kind, cwd);
       }
     }
