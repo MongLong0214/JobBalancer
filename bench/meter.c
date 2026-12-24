@@ -114,12 +114,21 @@ static double meter_ms(void) {
     return (micros(ru.ru_utime) + micros(ru.ru_stime)) / 1000.0;
 }
 
+static int memory_level(void) {
+    int level;
+    size_t size = sizeof(level);
+    if (sysctlbyname("kern.memorystatus_level", &level, &size, NULL, 0) ||
+        level < 0 || level > 100) return 0;
+    return level;
+}
+
 int main(int argc, char **argv) {
     if (argc == 2) {
         struct xsw_usage swap;
         size_t size = sizeof(swap);
         if (sysctlbyname("vm.swapusage", &swap, &size, NULL, 0)) return 1;
-        printf("%" PRIu64 "\n", (uint64_t)swap.xsu_used);
+        printf("{\"swapBytes\":%" PRIu64 ",\"memoryLevel\":%d}\n",
+               (uint64_t)swap.xsu_used, memory_level());
         return 0;
     }
     if (argc < 3) return 1;
@@ -177,8 +186,8 @@ int main(int argc, char **argv) {
         uint64_t now = mach_absolute_time();
         if (haveRoot && (now - lastReport) * scale.numer / scale.denom >= 50000000) {
             double cpu = reaped + (double)(orphanTicks + liveTicks) * scale.numer / scale.denom;
-            dprintf(3, "{\"cpuMs\":%.6f,\"meterMs\":%.6f,\"footprintBytes\":%" PRIu64 "}\n",
-                    cpu / 1e6, meter_ms(), footprint);
+            dprintf(3, "{\"cpuMs\":%.6f,\"meterMs\":%.6f,\"footprintBytes\":%" PRIu64
+                    ",\"memoryLevel\":%d}\n", cpu / 1e6, meter_ms(), footprint, memory_level());
             lastReport = now;
         }
         if (!finished) {
@@ -207,8 +216,8 @@ int main(int argc, char **argv) {
 
     double cpu = reaped + (double)orphanTicks * scale.numer / scale.denom;
     dprintf(3, "{\"cpuMs\":%.6f,\"meterMs\":%.6f,\"peakFootprintBytes\":%" PRIu64
-            ",\"exitCode\":%d,\"signal\":%d,\"memoryKill\":%s}\n",
-            cpu / 1e6, meter_ms(), peak, WIFEXITED(status) ? WEXITSTATUS(status) : 0,
+            ",\"memoryLevel\":%d,\"exitCode\":%d,\"signal\":%d,\"memoryKill\":%s}\n",
+            cpu / 1e6, meter_ms(), peak, memory_level(), WIFEXITED(status) ? WEXITSTATUS(status) : 0,
             WIFSIGNALED(status) ? WTERMSIG(status) : 0, killed ? "true" : "false");
     return 0;
 }

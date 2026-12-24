@@ -1,10 +1,10 @@
 import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
-import { availableParallelism, freemem, tmpdir, totalmem } from "node:os";
+import { availableParallelism, tmpdir, totalmem } from "node:os";
 import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { macMeter } from "./mac.js";
-import { policyFor } from "./policy.js";
+import { estimateCores, policyFor, SAMPLE_MS } from "./policy.js";
 import { generate, kinds, preflight, workload } from "./workloads.js";
 
 function checkout(scored) {
@@ -90,7 +90,7 @@ async function loadHistory(path, out) {
 }
 
 async function schedule(jobs, meter, decide, state, builds, memoryLimitBytes, history) {
-  const machine = { cores: availableParallelism(), memoryBytes: totalmem() };
+  const machine = { cores: meter.cores ?? availableParallelism(), memoryBytes: totalmem() };
   const pending = [...jobs].sort((a, b) => a.arrivalMs - b.arrivalMs);
   const waiting = [];
   const active = new Map();
@@ -101,6 +101,8 @@ async function schedule(jobs, meter, decide, state, builds, memoryLimitBytes, hi
   const elapsed = () => performance.now() - start;
   const outsideCoresSeries = [];
   let ownMs = 0, previousOwn = 0, previousBusy = initialBusy, previousTime = 0;
+  let wakeWaiting;
+  let afterIdleGap = false;
 
   function sample() {
     const elapsedMs = elapsed();
@@ -112,6 +114,7 @@ async function schedule(jobs, meter, decide, state, builds, memoryLimitBytes, hi
     previousTime = elapsedMs;
     previousBusy = busy;
     previousOwn = ownMs;
+    wakeWaiting?.();
   }
 
   function launch(job, cores) {
@@ -124,19 +127,30 @@ async function schedule(jobs, meter, decide, state, builds, memoryLimitBytes, hi
     // Replace this job's cumulative reading, retaining its final CPU after exit.
     let accounted = 0;
     const live = { ...job, cores, started, averageCores: undefined, footprintBytes: 0 };
-    function progress({ cpuMs, meterMs = 0, footprintBytes }) {
+    const initialIdle = history && meter.idleMs();
+    let lastIdle = initialIdle, lastDuration = 0;
+    function progress({ cpuMs, meterMs = 0, footprintBytes }, final = false) {
+      const duration = elapsed() - started;
       if (history) {
-        const duration = elapsed() - started;
-        if (duration > 0) live.averageCores = cpuMs / duration;
+        if (duration > lastDuration || final) {
+          const idle = meter.idleMs();
+          // Check both the cumulative CPU window and the newest interval.
+          const idleCores = duration > lastDuration ? Math.min((idle - initialIdle) / duration,
+            (idle - lastIdle) / (duration - lastDuration)) : 0;
+          const average = duration ? cpuMs / duration : 0;
+          live.averageCores = estimateCores(live, history, average, idleCores, final);
+          lastIdle = idle;
+          lastDuration = duration;
+        }
         live.footprintBytes = footprintBytes;
       }
       const total = cpuMs + meterMs;
       ownMs += total - accounted;
       accounted = total;
+      return duration;
     }
     const done = Promise.resolve().then(() => meter.execute(cmd, memoryLimitBytes, progress)).then(reading => {
-      progress(reading);
-      const runMs = elapsed() - started;
+      const runMs = progress(reading, true);
       const { cpuMs, peakFootprintBytes, exitCode, signal, memoryKill } = reading;
       // A peer may have started and finished before this job returned.
       if (busy !== undefined && results.length === launched)
@@ -145,25 +159,28 @@ async function schedule(jobs, meter, decide, state, builds, memoryLimitBytes, hi
         runMs, cpuMs, averageCores: runMs ? cpuMs / runMs : 0,
         peakFootprintBytes, exitCode, signal, memoryKill: memoryKill || signal === "SIGKILL",
       });
-      if (history) learn(history, result);
+      if (history) learn(history, { ...result, averageCores: live.averageCores });
       active.delete(job.id);
     });
     active.set(job.id, { job: live, done });
   }
 
-  const interval = setInterval(sample, 1000);
+  const interval = setInterval(sample, SAMPLE_MS);
   try {
     while (pending.length || waiting.length || active.size) {
       const time = elapsed();
       while (pending.length && pending[0].arrivalMs <= time) waiting.push(pending.shift());
       const running = Array.from(active.values(), entry => entry.job);
-      if (history) machine.freeMemoryBytes = freemem();
+      if (history && waiting.length) machine.freeMemoryBytes = meter.availableMemoryBytes(afterIdleGap);
       for (const { id, cores } of decide({ machine, running, waiting, time, history })) {
         const index = waiting.findIndex(job => job.id === id);
         if (index < 0) throw new Error("Policy selected a job that is not waiting");
         launch(waiting.splice(index, 1)[0], cores);
       }
       const events = Array.from(active.values(), entry => entry.done);
+      afterIdleGap = active.size === 0;
+      if (history && waiting.length && active.size)
+        events.push(new Promise(resolve => { wakeWaiting = resolve; }));
       const timer = new AbortController();
       if (pending.length) {
         const ms = Math.min(2 ** 31 - 1, Math.ceil(pending[0].arrivalMs - elapsed()));
@@ -176,6 +193,7 @@ async function schedule(jobs, meter, decide, state, builds, memoryLimitBytes, hi
         await Promise.allSettled(Array.from(active.values(), entry => entry.done));
         throw error;
       } finally {
+        wakeWaiting = undefined;
         timer.abort();
       }
     }

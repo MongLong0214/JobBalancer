@@ -4,6 +4,7 @@ import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
+import { availableBytes } from "../../bench/mac.js";
 import { fixed, policyFor } from "../../bench/policy.js";
 import { run } from "../../bench/runner.js";
 
@@ -52,6 +53,8 @@ test("dynamic learns peak maxima from an immutable runner result and the current
   await assert.rejects(run({ ...options, policy: "dynamic", history, out: history }), /separate output/);
   for (const peak of [120, 40]) {
     const result = await run({ ...options, policy: "dynamic", history }, () => ({
+      idleMs: () => 0,
+      availableMemoryBytes: () => 16 * 1024 ** 3,
       busyMs: () => 0,
       swapBytes: () => 0,
       execute({ argv, env }) {
@@ -65,6 +68,66 @@ test("dynamic learns peak maxima from an immutable runner result and the current
     assert.equal(await readFile(history, "utf8"), seed);
   }
 });
+
+const GiB = 1024 ** 3;
+
+test("dynamic admits both jobs with reclaimable cache included", async t => {
+  const options = await fixture(t, ["a", "b"].map(id => ({
+    ...job(id), expectedPeakBytes: 16 * GiB,
+  })));
+  let launched = 0;
+  const available = availableBytes(78, 48 * GiB);
+  assert.equal(available, Math.floor(37.44 * GiB));
+  await run({ ...options, policy: "dynamic" }, () => ({
+    cores: 4, busyMs: () => 0, idleMs: () => 0, swapBytes: () => 0,
+    availableMemoryBytes: () => available,
+    async execute() {
+      launched++;
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(launched, 2);
+      return { cpuMs: 0, peakFootprintBytes: 16 * GiB, exitCode: 0 };
+    },
+  }));
+});
+
+for (const idle of [false, true]) {
+  test(`dynamic retries after memory recovers, low CPU with idle cores = ${idle}`, async t => {
+    const options = await fixture(t, [
+      job("first", { argument: "-j{cores}" }), { ...job("next"), kind: "external" },
+    ]);
+    const history = join(dirname(options.out), "seed.json");
+    await writeFile(history, JSON.stringify({ history: [
+      { kind: "demo", averageCores: 3, peakFootprintBytes: GiB },
+      { kind: "external", averageCores: 3, peakFootprintBytes: GiB },
+    ] }));
+    let tick, launched = 0, level = 0, idleMs = 0;
+    t.mock.method(globalThis, "setInterval", (callback, ms) => {
+      assert.equal(ms, 1000);
+      tick = callback;
+    });
+    const result = await run({ ...options, policy: "dynamic", history }, () => ({
+      cores: 4, busyMs: () => 0, idleMs: () => idleMs, swapBytes: () => 0,
+      availableMemoryBytes: () => availableBytes(level, 48 * GiB),
+      async execute(cmd, limit, progress) {
+        if (++launched === 1) {
+          if (idle) idleMs += 1000;
+          progress({ cpuMs: 0, footprintBytes: GiB });
+          tick();
+          await new Promise(resolve => setImmediate(resolve));
+          assert.equal(launched, 1);
+          level = 78;
+          tick();
+          await new Promise(resolve => setImmediate(resolve));
+          assert.equal(launched, idle ? 2 : 1);
+          if (idle) idleMs += 1000;
+        }
+        return { cpuMs: 0, peakFootprintBytes: GiB, exitCode: 0 };
+      },
+    }));
+    assert.equal(result.jobs[0].averageCores, 0);
+    assert.equal(result.history.find(row => row.kind === "demo").averageCores, idle ? 0 : 3);
+  });
+}
 
 test("macOS CLI writes results before returning failure",
   { skip: process.platform !== "darwin" }, async t => {

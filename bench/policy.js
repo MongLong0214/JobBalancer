@@ -11,20 +11,30 @@ const RESERVE = 1024 ** 3; // Leave headroom for the OS and growth between sampl
 const UNKNOWN_CORES = 1; // Assume one worker for commands without a limit.
 const INITIAL_USE = 0.5; // Leave room for overlap while a new parallel job ramps up.
 const TEST_CORES = 2; // Allow concurrent tests even with a single build worker.
+const IDLE_CORES = 1; // Require a spare worker's worth of CPU before trusting a decrease.
+export const SAMPLE_MS = 1000; // Recheck blocked jobs at the machine sampling cadence.
+
+function demand(job, history, live = false) {
+  const observed = history.get(job.kind)?.averageCores;
+  const limit = live ? job.cores ?? 1 : 1;
+  const usage = live ? job.averageCores : undefined;
+  if (job.share === "none") return Math.max(1, usage ?? observed ?? UNKNOWN_CORES);
+  // -j controls compilation only. A quiet build doesn't bound the test phase.
+  if (job.kind === "swift-test")
+    return Math.max(1, observed ?? TEST_CORES, usage ?? limit * INITIAL_USE);
+  return Math.max(1, usage ?? Math.min(limit, observed ?? limit * INITIAL_USE));
+}
+
+export function estimateCores(job, history, average, idleCores, learning = false) {
+  if (idleCores >= IDLE_CORES) return average;
+  const prior = demand(job, history, true);
+  // A narrow grant can hide a larger estimate learned from another run.
+  return Math.max(average, prior, learning ? history.get(job.kind)?.averageCores ?? 0 : 0);
+}
 
 // History is indexed by kind. Grants are immutable, but actual usage may be lower.
 export function dynamic({ machine, running, waiting, history = new Map() }) {
   const peak = job => history.get(job.kind)?.peakFootprintBytes ?? job.expectedPeakBytes ?? UNKNOWN_PEAK;
-  function demand(job, live = false) {
-    const observed = history.get(job.kind)?.averageCores;
-    const limit = live ? job.cores ?? 1 : 1;
-    const usage = live ? job.averageCores : undefined;
-    if (job.share === "none") return Math.max(1, usage ?? observed ?? UNKNOWN_CORES);
-    // -j controls compilation only. A quiet build doesn't bound the test phase.
-    if (job.kind === "swift-test")
-      return Math.max(1, observed ?? TEST_CORES, usage ?? limit * INITIAL_USE);
-    return Math.max(1, usage ?? Math.min(limit, observed ?? limit * INITIAL_USE));
-  }
 
   let bytes = (machine.freeMemoryBytes ?? machine.memoryBytes) - RESERVE;
   let cores = machine.cores;
@@ -32,7 +42,7 @@ export function dynamic({ machine, running, waiting, history = new Map() }) {
     // Live allocations have already been deducted from free memory.
     const current = job.footprintBytes ?? 0;
     bytes -= Math.max(peak(job), current) - (machine.freeMemoryBytes === undefined ? 0 : current);
-    cores -= demand(job, true);
+    cores -= demand(job, history, true);
   }
 
   // Admit a FIFO prefix at minimum shares. Drain for a blocked head, even
@@ -40,7 +50,7 @@ export function dynamic({ machine, running, waiting, history = new Map() }) {
   const starts = [];
   let adjustable = 0;
   for (const job of waiting) {
-    const required = Math.ceil(demand(job));
+    const required = Math.ceil(demand(job, history));
     if ((running.length || starts.length) && (peak(job) > bytes || required > cores)) break;
     bytes -= peak(job);
     cores -= required;

@@ -1,12 +1,26 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { dynamic } from "../../bench/policy.js";
+import { dynamic, estimateCores } from "../../bench/policy.js";
 
 const GiB = 1024 ** 3;
 const machine = { cores: 12, memoryBytes: 16 * GiB };
 const a = { id: "a", kind: "unknown", share: "start" };
 const b = { ...a, id: "b" };
 const c = { ...a, id: "c" };
+
+test("contention preserves default and earlier demand but accepts higher CPU readings", () => {
+  const running = { ...a, cores: 8 };
+  const history = new Map();
+  assert.equal(estimateCores(running, history, 0.5, 0), 4);
+  assert.equal(estimateCores(running, history, 0.5, 0, true), 4);
+  running.averageCores = estimateCores(running, history, 6, 0);
+  assert.equal(running.averageCores, 6);
+  assert.equal(estimateCores(running, history, 1, 0), 6);
+  assert.equal(estimateCores(running, history, 7, 0, true), 7);
+  assert.equal(estimateCores(running, history, 1, 2), 1);
+  history.set(a.kind, { averageCores: 10 });
+  assert.equal(estimateCores(running, history, 1, 0, true), 10);
+});
 
 test("solo, simultaneous and later starts reuse idle and released cores", () => {
   const waiting = [c];
