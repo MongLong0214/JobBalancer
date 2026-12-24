@@ -7,7 +7,7 @@ import { macMeter } from "./mac.js";
 import { estimateCores, policyFor, SAMPLE_MS } from "./policy.js";
 import { generate, kinds, preflight, workload } from "./workloads.js";
 
-function checkout(scored) {
+export function checkout(scored) {
   const git = (...args) => execFileSync("git", args, {
     cwd: new URL("../", import.meta.url), encoding: "utf8",
   }).trim();
@@ -68,7 +68,7 @@ function learn(history, { kind, peakFootprintBytes, averageCores }) {
 }
 
 // A previous runner result is a read-only seed. Each run owns its own copy.
-async function loadHistory(path, out) {
+export async function loadHistory(path, out) {
   const history = new Map();
   if (path === undefined) return history;
   const source = await stat(path);
@@ -89,7 +89,7 @@ async function loadHistory(path, out) {
   return history;
 }
 
-async function schedule(jobs, meter, decide, state, builds, memoryLimitBytes, history) {
+async function schedule(jobs, meter, decide, state, builds, memoryLimitBytes, history, onKill) {
   const machine = { cores: meter.cores ?? availableParallelism(), memoryBytes: totalmem() };
   const pending = [...jobs].sort((a, b) => a.arrivalMs - b.arrivalMs);
   const waiting = [];
@@ -150,14 +150,16 @@ async function schedule(jobs, meter, decide, state, builds, memoryLimitBytes, hi
       return duration;
     }
     const done = Promise.resolve().then(() => meter.execute(cmd, memoryLimitBytes, progress)).then(reading => {
-      const runMs = progress(reading, true);
       const { cpuMs, peakFootprintBytes, exitCode, signal, memoryKill } = reading;
+      const killed = memoryKill || signal === "SIGKILL";
+      if (killed) onKill?.();
+      const runMs = progress(reading, true);
       // A peer may have started and finished before this job returned.
       if (busy !== undefined && results.length === launched)
         result.outsideCores = outsideCores(busy, meter.busyMs(), accounted, runMs);
       Object.assign(result, {
         runMs, cpuMs, averageCores: runMs ? cpuMs / runMs : 0,
-        peakFootprintBytes, exitCode, signal, memoryKill: memoryKill || signal === "SIGKILL",
+        peakFootprintBytes, exitCode, signal, memoryKill: killed,
       });
       if (history) learn(history, { ...result, averageCores: live.averageCores });
       active.delete(job.id);
@@ -238,8 +240,16 @@ export async function coreLimits(out, selected = kinds.filter(kind => kind !== "
   return runBatch(jobs, false, "core-limits", alone, out, 0, prepare, { check });
 }
 
-async function runBatch(jobs, scored, policy, decide, out, memoryLimitBytes, prepare, { check = preflight, history }) {
+export function runTrial({ batch, commit, memoryLimitBytes, history }, policy, save, onKill, prepare = macMeter) {
+  const seed = policy === "dynamic" ? new Map(structuredClone(history)) : undefined;
+  return runBatch(structuredClone(batch.jobs), batch.scored ?? true, policy, policyFor(policy),
+    undefined, memoryLimitBytes, prepare, { history: seed, expectedCommit: commit, save, onKill });
+}
+
+async function runBatch(jobs, scored, policy, decide, out, memoryLimitBytes, prepare,
+  { check = preflight, history, expectedCommit, save, onKill }) {
   const commit = checkout(scored);
+  if (expectedCommit && commit !== expectedCommit) throw new Error("Series commit changed");
   const root = await mkdtemp(join(tmpdir(), "jobbalancer-bench-"));
   try {
     const state = join(root, "state");
@@ -256,11 +266,14 @@ async function runBatch(jobs, scored, policy, decide, out, memoryLimitBytes, pre
       }
     }
     const meter = await prepare(root);
-    const stats = await schedule(jobs, meter, decide, state, builds, memoryLimitBytes, history);
+    const stats = await schedule(jobs, meter, decide, state, builds, memoryLimitBytes, history, onKill);
     const result = { policy, commit, scored, memoryLimitBytes, blas, ...stats };
     if (history) result.history = [...history.values()];
-    await mkdir(dirname(out), { recursive: true });
-    await writeFile(out, JSON.stringify(result, null, 2) + "\n");
+    if (save) save(result);
+    else {
+      await mkdir(dirname(out), { recursive: true });
+      await writeFile(out, JSON.stringify(result, null, 2) + "\n");
+    }
     return result;
   } finally {
     await rm(root, { recursive: true, force: true });

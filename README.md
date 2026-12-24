@@ -97,6 +97,43 @@ CPU as well as the jobs' CPU. Live process-tree readings arrive about every
 entirely between samples. Sampling lag can shift CPU across interval boundaries,
 and meter work after the final report can appear as outside use.
 
+### Paired comparison
+
+From a clean checkout, run one counted pair, finish the series or print its
+Markdown report with these commands.
+
+```sh
+node bench/compare.js run bench/results/series.json
+node bench/compare.js run bench/results/series.json --pairs 10
+node bench/compare.js report bench/results/series.json
+```
+
+Each invocation adds up to the requested number of counted pairs and stops at
+ten total. Fixed goes first on odd attempts and dynamic on even attempts.
+Run one invocation at a time per file. After an interruption, use the same file
+and options. Completed pairs stay recorded. Incomplete attempts remain listed
+as aborted and get a replacement on resume.
+
+The default batch is `bench/mixed.json`. Optional run arguments are `--batch FILE`,
+`--memory-limit-bytes N` (positive, default 14 GiB per job for both policies)
+and `--history FILE` (a runner result, default empty history). The series stores
+the starting history and copies it for each dynamic run. Resume checks the
+commit, batch, policy source, limit, starting history and void rule. Keep the
+series JSON private because it includes the batch and raw results. Share the
+Markdown output.
+
+Before the first attempt the series records the void rule. At least four
+outside cores for three continuous seconds over two or more consecutive
+intervals in either run voids the pair. A void gets a replacement. A memory
+kill always counts and fails the comparison, even during outside activity or
+an interrupted attempt.
+
+Dynamic must win at least nine of ten pairs outright. All jobs must run and
+neither policy may have a memory kill. Across counted runs, dynamic must
+match or beat fixed on total swap growth, failed jobs divided by jobs run,
+and maximum wait. The separate 20% target measures the reduction in total
+completion time relative to fixed.
+
 ### Custom batches
 
 Run `npm run bench -- --policy fixed --batch batch.json --out bench/results/run.json` with optional `--memory-limit-bytes N` (0 disables the limit).
