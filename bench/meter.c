@@ -177,7 +177,8 @@ int main(int argc, char **argv) {
         uint64_t now = mach_absolute_time();
         if (haveRoot && (now - lastReport) * scale.numer / scale.denom >= 50000000) {
             double cpu = reaped + (double)(orphanTicks + liveTicks) * scale.numer / scale.denom;
-            dprintf(3, "{\"cpuMs\":%.6f,\"meterMs\":%.6f}\n", cpu / 1e6, meter_ms());
+            dprintf(3, "{\"cpuMs\":%.6f,\"meterMs\":%.6f,\"footprintBytes\":%" PRIu64 "}\n",
+                    cpu / 1e6, meter_ms(), footprint);
             lastReport = now;
         }
         if (!finished) {

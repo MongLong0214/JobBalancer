@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { availableParallelism, tmpdir, totalmem } from "node:os";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { availableParallelism, freemem, tmpdir, totalmem } from "node:os";
 import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { macMeter } from "./mac.js";
@@ -59,7 +59,37 @@ function outsideCores(before, after, cpuMs, elapsedMs) {
   return elapsedMs > 0 ? Math.max(0, after - before - cpuMs) / elapsedMs : 0;
 }
 
-async function schedule(jobs, meter, decide, state, builds, memoryLimitBytes) {
+function learn(history, { kind, peakFootprintBytes, averageCores }) {
+  const previous = history.get(kind);
+  history.set(kind, {
+    kind, peakFootprintBytes: Math.max(previous?.peakFootprintBytes ?? 0, peakFootprintBytes),
+    averageCores,
+  });
+}
+
+// A previous runner result is a read-only seed. Each run owns its own copy.
+async function loadHistory(path, out) {
+  const history = new Map();
+  if (path === undefined) return history;
+  const source = await stat(path);
+  const target = await stat(out).catch(error => {
+    if (error.code !== "ENOENT") throw error;
+  });
+  if (target && source.dev === target.dev && source.ino === target.ino)
+    throw new Error("--history requires a separate output file");
+  const seed = JSON.parse(await readFile(path, "utf8"));
+  const rows = seed?.history ?? seed?.jobs;
+  if (!Array.isArray(rows)) throw new Error("Expected a runner result for --history");
+  for (const row of rows) {
+    if (typeof row?.kind !== "string" || !Number.isSafeInteger(row.peakFootprintBytes) ||
+        row.peakFootprintBytes < 0 || !Number.isFinite(row.averageCores) || row.averageCores < 0)
+      throw new Error("Invalid history reading");
+    learn(history, row);
+  }
+  return history;
+}
+
+async function schedule(jobs, meter, decide, state, builds, memoryLimitBytes, history) {
   const machine = { cores: availableParallelism(), memoryBytes: totalmem() };
   const pending = [...jobs].sort((a, b) => a.arrivalMs - b.arrivalMs);
   const waiting = [];
@@ -93,7 +123,13 @@ async function schedule(jobs, meter, decide, state, builds, memoryLimitBytes) {
     const cmd = command(job, cores, state, builds.get(job.id));
     // Replace this job's cumulative reading, retaining its final CPU after exit.
     let accounted = 0;
-    function progress({ cpuMs, meterMs = 0 }) {
+    const live = { ...job, cores, started, averageCores: undefined, footprintBytes: 0 };
+    function progress({ cpuMs, meterMs = 0, footprintBytes }) {
+      if (history) {
+        const duration = elapsed() - started;
+        if (duration > 0) live.averageCores = cpuMs / duration;
+        live.footprintBytes = footprintBytes;
+      }
       const total = cpuMs + meterMs;
       ownMs += total - accounted;
       accounted = total;
@@ -109,9 +145,10 @@ async function schedule(jobs, meter, decide, state, builds, memoryLimitBytes) {
         runMs, cpuMs, averageCores: runMs ? cpuMs / runMs : 0,
         peakFootprintBytes, exitCode, signal, memoryKill: memoryKill || signal === "SIGKILL",
       });
+      if (history) learn(history, result);
       active.delete(job.id);
     });
-    active.set(job.id, { job: { ...job, cores, started }, done });
+    active.set(job.id, { job: live, done });
   }
 
   const interval = setInterval(sample, 1000);
@@ -120,7 +157,8 @@ async function schedule(jobs, meter, decide, state, builds, memoryLimitBytes) {
       const time = elapsed();
       while (pending.length && pending[0].arrivalMs <= time) waiting.push(pending.shift());
       const running = Array.from(active.values(), entry => entry.job);
-      for (const { id, cores } of decide({ machine, running, waiting, time })) {
+      if (history) machine.freeMemoryBytes = freemem();
+      for (const { id, cores } of decide({ machine, running, waiting, time, history })) {
         const index = waiting.findIndex(job => job.id === id);
         if (index < 0) throw new Error("Policy selected a job that is not waiting");
         launch(waiting.splice(index, 1)[0], cores);
@@ -155,14 +193,16 @@ async function schedule(jobs, meter, decide, state, builds, memoryLimitBytes) {
   };
 }
 
-export async function run({ policy, batch, out, memoryLimitBytes = 0 }, prepare = macMeter) {
+export async function run({ policy, batch, out, history, memoryLimitBytes = 0 }, prepare = macMeter) {
   const decide = policyFor(policy);
   if (!batch || !out) throw new Error("Specify --batch <file> and --out <file>");
   if (!Number.isSafeInteger(memoryLimitBytes) || memoryLimitBytes < 0)
     throw new Error("Expected a nonnegative integer memory limit in bytes");
   const input = JSON.parse(await readFile(batch, "utf8"));
   validate(input);
-  return runBatch(input.jobs, input.scored ?? true, policy, decide, out, memoryLimitBytes, prepare);
+  if (history !== undefined && policy !== "dynamic") throw new Error("--history requires --policy dynamic");
+  const seed = policy === "dynamic" ? await loadHistory(history, out) : undefined;
+  return runBatch(input.jobs, input.scored ?? true, policy, decide, out, memoryLimitBytes, prepare, { history: seed });
 }
 
 export async function coreLimits(out, selected = kinds.filter(kind => kind !== "memory"), prepare = macMeter, check = preflight) {
@@ -177,10 +217,10 @@ export async function coreLimits(out, selected = kinds.filter(kind => kind !== "
     const { id, share, limit } = waiting[0];
     return [{ id, cores: share === "none" ? null : limit === "all" ? machine.cores : limit }];
   }
-  return runBatch(jobs, false, "core-limits", alone, out, 0, prepare, check);
+  return runBatch(jobs, false, "core-limits", alone, out, 0, prepare, { check });
 }
 
-async function runBatch(jobs, scored, policy, decide, out, memoryLimitBytes, prepare, check = preflight) {
+async function runBatch(jobs, scored, policy, decide, out, memoryLimitBytes, prepare, { check = preflight, history }) {
   const commit = checkout(scored);
   const root = await mkdtemp(join(tmpdir(), "jobbalancer-bench-"));
   try {
@@ -198,8 +238,9 @@ async function runBatch(jobs, scored, policy, decide, out, memoryLimitBytes, pre
       }
     }
     const meter = await prepare(root);
-    const stats = await schedule(jobs, meter, decide, state, builds, memoryLimitBytes);
+    const stats = await schedule(jobs, meter, decide, state, builds, memoryLimitBytes, history);
     const result = { policy, commit, scored, memoryLimitBytes, blas, ...stats };
+    if (history) result.history = [...history.values()];
     await mkdir(dirname(out), { recursive: true });
     await writeFile(out, JSON.stringify(result, null, 2) + "\n");
     return result;

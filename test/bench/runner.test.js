@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fixed, policyFor } from "../../bench/policy.js";
 import { run } from "../../bench/runner.js";
@@ -29,11 +29,41 @@ test("fixed selects the first four and only refills free slots", () => {
   assert.deepEqual(fixed({ running: waiting.slice(0, 4), waiting: [waiting[4]] }), []);
 });
 
-test("CLI explains why dynamic cannot run", () => {
-  const child = spawnSync(process.execPath, ["bench/cli.js", "--policy", "dynamic"],
-    { encoding: "utf8" });
-  assert.equal(child.status, 1);
-  assert.match(child.stderr, /dynamic policy is not implemented/);
+test("dynamic CLI runs a custom batch on macOS",
+  { skip: process.platform !== "darwin" }, async t => {
+    const { batch, out } = await fixture(t, [job("demo")]);
+    const child = spawnSync(process.execPath, [
+      "bench/cli.js", "--policy", "dynamic", "--batch", batch, "--out", out,
+    ], { encoding: "utf8" });
+    assert.equal(child.status, 0, child.stderr);
+    const result = JSON.parse(await readFile(out, "utf8"));
+    assert.equal(result.policy, "dynamic");
+    assert.equal(result.jobs[0].cores, null);
+  });
+
+test("dynamic learns peak maxima from an immutable runner result and the current run", async t => {
+  const options = await fixture(t, [
+    job("a", { argument: "-j{cores}" }), job("b", { environment: "BENCH_TEST_THREADS" }),
+  ]);
+  const history = join(dirname(options.out), "seed.json");
+  const seed = JSON.stringify({ jobs: [90, 20].map(peakFootprintBytes =>
+    ({ kind: "demo", peakFootprintBytes, averageCores: 1 })) });
+  await writeFile(history, seed);
+  await assert.rejects(run({ ...options, policy: "dynamic", history, out: history }), /separate output/);
+  for (const peak of [120, 40]) {
+    const result = await run({ ...options, policy: "dynamic", history }, () => ({
+      busyMs: () => 0,
+      swapBytes: () => 0,
+      execute({ argv, env }) {
+        const first = argv.at(-1).startsWith("-j");
+        if (first) assert.match(argv.at(-1), /^-j[1-9]\d*$/);
+        else assert(Number(env.BENCH_TEST_THREADS) > 0);
+        return { cpuMs: 1, peakFootprintBytes: first ? peak : 10, exitCode: 0 };
+      },
+    }));
+    assert.equal(result.history[0].peakFootprintBytes, Math.max(90, peak));
+    assert.equal(await readFile(history, "utf8"), seed);
+  }
 });
 
 test("macOS CLI writes results before returning failure",

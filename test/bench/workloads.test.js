@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, readFile, readdir, rm } from "node:fs/promises";
 import { availableParallelism, tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { fixed } from "../../bench/policy.js";
+import { dynamic, fixed } from "../../bench/policy.js";
 import { coreLimits, validate } from "../../bench/runner.js";
 import { generate, kinds, preflight, workload } from "../../bench/workloads.js";
 
@@ -26,21 +26,24 @@ test("mixed arrivals include a solo start and simultaneous jobs", async () => {
   }
 });
 
-test("fixed queues both bursts and finishes the mixed batch in 8–12 minutes", async () => {
-  const { jobs } = JSON.parse(await readFile(new URL("../../bench/mixed.json", import.meta.url)));
+// Hold service times constant to isolate queueing effects from workload scaling.
+function simulate(jobs, decide) {
+  const machine = { cores: 12, memoryBytes: 64 * 1024 ** 3 };
   const seconds = { "swift-build": 36, "swift-test": 39, numeric: 76, encode: 62, serial: 66, memory: 45 };
-  const pending = jobs.sort((a, b) => a.arrivalMs - b.arrivalMs);
+  const pending = jobs.map(job => ({
+    ...job, share: ["serial", "memory"].includes(job.kind) ? "none" : "start",
+  })).sort((a, b) => a.arrivalMs - b.arrivalMs);
   const lastArrival = pending.at(-1).arrivalMs;
   const waiting = [];
   let running = [], time = 0, longestWait = 0;
   let queued = false, laterSolo = false, queuedAgain = false, memoryOverlap = false;
   while (pending.length || waiting.length || running.length) {
     while (pending.length && pending[0].arrivalMs <= time) waiting.push(pending.shift());
-    for (const { id } of fixed({ machine: { cores: 12 }, running, waiting, time })) {
+    for (const { id, cores } of decide({ machine, running, waiting, time })) {
       const job = waiting.shift();
       assert.equal(id, job.id);
       longestWait = Math.max(longestWait, time - job.arrivalMs);
-      running.push({ ...job, end: time + seconds[job.kind] * 1000 });
+      running.push({ ...job, cores, end: time + seconds[job.kind] * 1000 });
     }
     if (waiting.length) {
       queued = true;
@@ -52,10 +55,24 @@ test("fixed queues both bursts and finishes the mixed batch in 8–12 minutes", 
     assert(Number.isFinite(time));
     running = running.filter(job => job.end > time);
   }
+  return { memoryOverlap, queuedAgain, time, longestWait, lastArrival, seconds };
+}
+
+test("fixed queues both bursts and finishes the mixed batch in 8–12 minutes", async () => {
+  const { jobs } = JSON.parse(await readFile(new URL("../../bench/mixed.json", import.meta.url)));
+  const { memoryOverlap, queuedAgain, time, longestWait, lastArrival, seconds } = simulate(jobs, fixed);
   assert(memoryOverlap && queuedAgain);
   assert(longestWait > 0);
   assert(time >= 480000 && time <= 720000, `finished at ${time} ms`);
   assert(time - lastArrival > Math.max(...Object.values(seconds)) * 1000);
+});
+
+test("dynamic reduces the longest simulated mixed batch wait", async t => {
+  const { jobs } = JSON.parse(await readFile(new URL("../../bench/mixed.json", import.meta.url)));
+  const baseline = simulate(jobs, fixed).longestWait;
+  const adaptive = simulate(jobs, dynamic).longestWait;
+  t.diagnostic(`Longest wait in ms: fixed ${baseline}, dynamic ${adaptive}`);
+  assert(adaptive < baseline);
 });
 
 test("build and test generate identical packages and Python inputs repeat", async t => {

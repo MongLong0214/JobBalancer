@@ -7,12 +7,13 @@ try {
       policy: { type: "string", default: "fixed" },
       batch: { type: "string" },
       out: { type: "string" },
+      history: { type: "string" },
       "core-limits": { type: "boolean" },
       kinds: { type: "string" },
       "memory-limit-bytes": { type: "string" },
     },
   });
-  if (values["core-limits"] && (values.batch || values.policy !== "fixed" || values["memory-limit-bytes"]))
+  if (values["core-limits"] && (values.batch || values.history || values.policy !== "fixed" || values["memory-limit-bytes"]))
     throw new Error("Use --core-limits with --out and optional --kinds");
   if (!values["core-limits"] && values.kinds !== undefined)
     throw new Error("--kinds requires --core-limits");
