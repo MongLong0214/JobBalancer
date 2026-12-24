@@ -11,7 +11,7 @@ const RESERVE = 1024 ** 3; // Leave headroom for the OS and growth between sampl
 const UNKNOWN_CORES = 1; // Assume one worker for commands without a limit.
 const INITIAL_USE = 0.5; // Leave room for overlap while a new parallel job ramps up.
 const TEST_CORES = 2; // Allow concurrent tests even with a single build worker.
-const IDLE_CORES = 1; // Require a spare worker's worth of CPU before trusting a decrease.
+const MIN_IDLE_FRACTION = 0.5; // A few idle cores can coexist with CPU starvation.
 export const SAMPLE_MS = 1000; // Recheck blocked jobs at the machine sampling cadence.
 
 function demand(job, history, live = false) {
@@ -25,8 +25,8 @@ function demand(job, history, live = false) {
   return Math.max(1, usage ?? Math.min(limit, observed ?? limit * INITIAL_USE));
 }
 
-export function estimateCores(job, history, average, idleCores, learning = false) {
-  if (idleCores >= IDLE_CORES) return average;
+export function estimateCores(job, history, average, idleFraction, learning = false) {
+  if (idleFraction >= MIN_IDLE_FRACTION) return average;
   const prior = demand(job, history, true);
   // A narrow grant can hide a larger estimate learned from another run.
   return Math.max(average, prior, learning ? history.get(job.kind)?.averageCores ?? 0 : 0);

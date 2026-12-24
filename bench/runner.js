@@ -138,7 +138,7 @@ async function schedule(jobs, meter, decide, state, builds, memoryLimitBytes, hi
           const idleCores = duration > lastDuration ? Math.min((idle - initialIdle) / duration,
             (idle - lastIdle) / (duration - lastDuration)) : 0;
           const average = duration ? cpuMs / duration : 0;
-          live.averageCores = estimateCores(live, history, average, idleCores, final);
+          live.averageCores = estimateCores(live, history, average, idleCores / machine.cores, final);
           lastIdle = idle;
           lastDuration = duration;
         }

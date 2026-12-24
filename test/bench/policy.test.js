@@ -17,9 +17,27 @@ test("contention preserves default and earlier demand but accepts higher CPU rea
   assert.equal(running.averageCores, 6);
   assert.equal(estimateCores(running, history, 1, 0), 6);
   assert.equal(estimateCores(running, history, 7, 0, true), 7);
-  assert.equal(estimateCores(running, history, 1, 2), 1);
+  assert.equal(estimateCores(running, history, 1, 0.5), 1);
   history.set(a.kind, { averageCores: 10 });
   assert.equal(estimateCores(running, history, 1, 0, true), 10);
+});
+
+test("2.6 idle cores out of 12 can still leave a parallel job starved", () => {
+  const running = { ...a, kind: "numeric", cores: 4 };
+  const history = new Map([[running.kind, { averageCores: 3.6 }]]);
+  const idleFraction = 2.6 / machine.cores;
+  running.averageCores = estimateCores(running, history, 0.78, idleFraction);
+  assert.equal(running.averageCores, 3.6);
+  assert.equal(estimateCores(running, history, 0.78, idleFraction, true), 3.6);
+});
+
+test("a mostly idle machine allows lower live and learned demand", () => {
+  const running = { ...a, cores: 4 };
+  const history = new Map([[running.kind, { averageCores: 3.6 }]]);
+  const idleFraction = 9 / machine.cores;
+  running.averageCores = estimateCores(running, history, 0.78, idleFraction);
+  assert.equal(running.averageCores, 0.78);
+  assert.equal(estimateCores(running, history, 0.78, idleFraction, true), 0.78);
 });
 
 test("solo, simultaneous and later starts reuse idle and released cores", () => {
