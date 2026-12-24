@@ -43,6 +43,43 @@ test("outside activity needs consecutive intervals and elapsed duration", () => 
   }
 });
 
+for (const policy of ["fixed", "dynamic"]) {
+  test(policy + " job failures count with and without outside activity", () => {
+    for (const busy of [false, true]) {
+      const series = example();
+      const pair = series.pairs[1];
+      const failed = pair[policy].jobs[0];
+      failed.waitMs = 42;
+      if (busy) {
+        failed.exitCode = null;
+        failed.signal = "SIGTERM";
+        pair[policy === "fixed" ? "dynamic" : "fixed"].outsideCoresSeries = samples(7, 7, 7);
+      } else {
+        failed.exitCode = 1;
+      }
+      const score = verdict(series);
+      assert.equal(score.count, 10);
+      assert.equal(score.wins, 9);
+      assert.equal(score[policy].failureRate, 0.1);
+      assert.equal(score[policy].longestWaitMs, 42);
+      assert.equal(score.fixed.completionMs, 100000);
+      assert.equal(score.dynamic.completionMs, 92000);
+      assert.equal(score.status, policy === "fixed" ? "PASS" : "FAIL");
+      assert.ok(report(series).includes("won — failed jobs (" + policy + ")"));
+    }
+  });
+}
+
+test("a disturbed pair lists failures under both policies", () => {
+  const series = example();
+  const pair = series.pairs[0];
+  pair.fixed.outsideCoresSeries = samples(7, 7, 7);
+  pair.fixed.jobs[0].exitCode = 1;
+  pair.dynamic.jobs[0].exitCode = 2;
+  assert.match(report(series), /lost — failed jobs \(fixed, dynamic\)/);
+  assert.equal(verdict(series).status, "PASS");
+});
+
 test("nine wins pass even below the separate reduction target", () => {
   const series = example();
   series.pairs[0].fixed.outsideCores = 12;
@@ -101,6 +138,22 @@ function meter(peakFootprintBytes = 1, memoryKill = false) {
     execute: () => ({ cpuMs: 1, peakFootprintBytes, exitCode: 0, memoryKill }),
   };
 }
+
+test("a runner error is distinct from an interruption and both are replaced", async t => {
+  const options = await fixture(t);
+  await assert.rejects(compare(options, () => { throw new Error("private meter error"); }), /private meter error/);
+  const series = readSeries(options.file);
+  assert.match(report(series), /1 .*aborted \(runner error\)/);
+  assert.doesNotMatch(report(series), /private meter error/);
+  series.pairs.push({ first: "fixed", kills: [], fixed: result(5000) });
+  series.pairs[1].fixed.jobs[0].exitCode = 1;
+  await writeFile(options.file, JSON.stringify(series));
+  const resumed = await compare(options, () => meter());
+  assert.match(report(resumed), /2 .*aborted$/m);
+  assert.equal(resumed.pairs.length, 3);
+  assert.equal(verdict(resumed).count, 1);
+  assert.equal(resumed.pairs[2].first, "fixed");
+});
 
 test("resume preserves finished pairs, replaces aborts and resets learned history", async t => {
   const options = await fixture(t);

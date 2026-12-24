@@ -21,14 +21,20 @@ export function disturbed(samples, rule) {
   return false;
 }
 
+function jobFailed(job) {
+  return job.exitCode !== 0 || job.memoryKill || Boolean(job.signal);
+}
+
 function classify(pair, rule) {
   const kills = policies.filter(p => pair.kills.includes(p) || pair[p]?.jobs.some(j => j.memoryKill));
-  if (kills.length) return { counted: true, kills, status: "memory kill (" + kills.join(", ") + ")" };
-  if (!pair.fixed || !pair.dynamic) return { counted: false, kills, status: "aborted" };
-  if (policies.some(p => disturbed(pair[p].outsideCoresSeries, rule)))
+  const failed = policies.filter(p => !kills.includes(p) && pair[p]?.jobs.some(jobFailed));
+  const note = failed.length ? " — failed jobs (" + failed.join(", ") + ")" : "";
+  if (kills.length) return { counted: true, kills, status: "memory kill (" + kills.join(", ") + ")" + note };
+  if (pair.runnerError || !pair.fixed || !pair.dynamic) return { counted: false, kills, status: "aborted" };
+  if (!failed.length && policies.some(p => disturbed(pair[p].outsideCoresSeries, rule)))
     return { counted: false, kills, status: "void" };
   const win = pair.dynamic.completionMs < pair.fixed.completionMs;
-  return { counted: true, kills, win, status: win ? "won" : "lost" };
+  return { counted: true, kills, win, status: (win ? "won" : "lost") + note };
 }
 
 function totals(pairs, policy, jobs) {
@@ -46,7 +52,7 @@ function totals(pairs, policy, jobs) {
     if (result.jobs.length !== jobs.length || !jobs.every(job => ids.has(job.id))) allRan = false;
     for (const job of result.jobs) {
       ran++;
-      if (job.exitCode !== 0 || job.memoryKill) failed++;
+      if (jobFailed(job)) failed++;
       longestWaitMs = Math.max(longestWaitMs, job.waitMs);
     }
   }
@@ -88,7 +94,7 @@ export function report(series) {
     "",
     `Each attempt runs the same ${batch.jobs.length} jobs under fixed (four slots) and dynamic. Counted pairs alternate the first policy.`,
     `Both limit each job to ${Number(memoryLimitBytes)} bytes. Each dynamic run starts with the same ${history.length} history entries.`,
-    `Either run voids the pair at ≥${Number(rule.outsideCores)} outside cores for ≥${Number(rule.durationMs)} ms across ≥${Number(rule.minSamples)} consecutive intervals.`,
+    `If no jobs fail, either run voids the pair at ≥${Number(rule.outsideCores)} outside cores for ≥${Number(rule.durationMs)} ms across ≥${Number(rule.minSamples)} consecutive intervals.`,
     "Void and aborted attempts are replaced. A memory kill always counts and fails the series.",
     "Dynamic must finish sooner in at least 9 of 10 counted pairs. Every job must run.",
     "Total swap growth, pooled failure rate and maximum wait must each be no higher than fixed.",
@@ -107,7 +113,7 @@ export function report(series) {
     "---: | --- | ---: | ---: | ---",
     ...series.pairs.map((pair, i) => [
       i + 1, pair.first === "fixed" ? "fixed" : "dynamic", seconds(pair.fixed?.completionMs),
-      seconds(pair.dynamic?.completionMs), rows[i].status,
+      seconds(pair.dynamic?.completionMs), rows[i].status + (pair.runnerError ? " (runner error)" : ""),
     ].join(" | ")),
   ].join("\n");
 }
@@ -154,16 +160,22 @@ export async function compare({ file, batch = new URL("./mixed.json", import.met
     const pair = { first: order[0], kills: [] };
     series.pairs.push(pair);
     save();
-    for (const policy of order) {
-      await runTrial(series.config, policy, result => {
-        pair[policy] = result;
-        save();
-      }, () => {
-        if (!pair.kills.includes(policy)) {
-          pair.kills.push(policy);
+    try {
+      for (const policy of order) {
+        await runTrial(series.config, policy, result => {
+          pair[policy] = result;
           save();
-        }
-      }, prepare);
+        }, () => {
+          if (!pair.kills.includes(policy)) {
+            pair.kills.push(policy);
+            save();
+          }
+        }, prepare);
+      }
+    } catch (error) {
+      pair.runnerError = true;
+      save();
+      throw error;
     }
     if (classify(pair, config.voidRule).counted) counted++;
   }

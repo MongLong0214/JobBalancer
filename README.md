@@ -111,7 +111,9 @@ node bench/compare.js report bench/results/series.json
 Each invocation adds up to the requested number of counted pairs and stops at
 ten total. Fixed goes first on odd counted pairs and dynamic on even ones,
 so each goes first five times in a full series. Void and aborted attempts
-stay in the report. Their replacements use the same policy order.
+stay in the report. Their replacements use the same policy order. An interruption
+appears as `aborted`. A benchmark error stops the run and appears as
+`aborted (runner error)` unless a memory kill already counts the attempt.
 
 Each invocation allows `--pairs` plus two attempts by default (three for one
 pair). Use `--max-attempts N` with a positive integer to change the limit.
@@ -129,7 +131,10 @@ Markdown output.
 
 Before the first attempt the series records the void rule. At least four
 outside cores for three continuous seconds over two or more consecutive
-intervals in either run voids the pair. A void gets a replacement. A memory
+intervals in either run voids the pair only if no jobs failed. A void gets a
+replacement. If a job exits with an error or dies by signal, the completed
+pair counts regardless of outside activity. The report names each affected
+policy and includes both runs in the totals. A memory
 kill always counts and fails the comparison, even during outside activity or
 an interrupted attempt.
 
