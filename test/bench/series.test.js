@@ -115,7 +115,7 @@ test("resume preserves finished pairs, replaces aborts and resets learned histor
   assert.deepEqual(resumed.pairs.slice(0, 2), original.pairs);
   assert.equal(verdict(resumed).rows[1].status, "aborted");
   assert.equal(verdict(resumed).count, 3);
-  assert.deepEqual(resumed.pairs.map(p => p.first), ["fixed", "dynamic", "fixed", "dynamic"]);
+  assert.deepEqual(resumed.pairs.map(p => p.first), ["fixed", "dynamic", "dynamic", "fixed"]);
   assert.equal(resumed.pairs[0].dynamic.history[0].peakFootprintBytes, 90);
   assert.equal(resumed.pairs[2].dynamic.history[0].peakFootprintBytes, 5);
   for (const p of resumed.pairs) {
@@ -128,13 +128,51 @@ test("resume replaces a void and stops at ten counted pairs", async t => {
   const options = await fixture(t);
   const series = await compare(options, () => meter());
   series.pairs = example().pairs;
-  series.pairs[0].fixed.outsideCoresSeries = samples(7, 7, 7);
+  series.pairs[9].fixed.outsideCoresSeries = samples(7, 7, 7);
   await writeFile(options.file, JSON.stringify(series));
   const resumed = await compare({ ...options, pairs: 10 }, () => meter());
   assert.equal(resumed.pairs.length, 11);
-  assert.equal(verdict(resumed).rows[0].status, "void");
+  assert.equal(verdict(resumed).rows[9].status, "void");
+  assert.deepEqual(resumed.pairs.slice(-2).map(p => p.first), ["dynamic", "dynamic"]);
+  assert.deepEqual(resumed.pairs.filter((_, i) => i !== 9).map(p => p.first), example().pairs.map(p => p.first));
   assert.equal(verdict(resumed).count, 10);
   await compare(options, () => assert.fail("already complete"));
+});
+
+test("repeated voids exhaust the default attempt budget and resume in the same order", async t => {
+  const options = await fixture(t);
+  let now = 0, tick, calls = 0;
+  t.mock.method(performance, "now", () => now);
+  t.mock.method(globalThis, "setInterval", callback => { tick = callback; });
+  const stopped = await compare(options, () => {
+    assert.ok(++calls <= 6, "started a fourth attempt");
+    return {
+      ...meter(),
+      busyMs: () => now * 8,
+      execute() {
+        now += 1500;
+        tick();
+        now += 1500;
+        return meter().execute();
+      },
+    };
+  });
+  assert.deepEqual(verdict(stopped).rows.map(row => row.status), ["void", "void", "void"]);
+  assert.match(report(stopped), /Stopped at the attempt limit \(3\)/);
+  assert.doesNotMatch(report(readSeries(options.file)), /attempt limit/);
+  const resumed = await compare({ ...options, pairs: 2, maxAttempts: 2 }, () => meter());
+  assert.deepEqual(resumed.pairs.map(p => p.first), ["fixed", "fixed", "fixed", "fixed", "dynamic"]);
+  assert.doesNotMatch(report(resumed), /attempt limit/);
+});
+
+test("a custom attempt limit includes counted pairs and must be a positive integer", async t => {
+  const options = await fixture(t);
+  for (const maxAttempts of [0, -1, 1.5, NaN]) {
+    await assert.rejects(compare({ ...options, maxAttempts }, () => assert.fail("started")), /attempt limit/);
+  }
+  const stopped = await compare({ ...options, pairs: 2, maxAttempts: 1 }, () => meter());
+  assert.equal(verdict(stopped).count, 1);
+  assert.match(report(stopped), /Stopped at the attempt limit \(1\)/);
 });
 
 test("an interrupted kill counts once even if the other run never returns", async t => {

@@ -84,8 +84,9 @@ export function report(series) {
     "# Policy comparison" + (batch.scored === false ? " (unscored trial)" : ""),
     "",
     `**${status}** — ${wins} dynamic wins in ${count} counted pairs.`,
+    ...(series.attemptLimit ? ["", `Stopped at the attempt limit (${series.attemptLimit}). Run again to continue.`] : []),
     "",
-    `Each attempt runs the same ${batch.jobs.length} jobs under fixed (four slots) and dynamic, alternating first policy.`,
+    `Each attempt runs the same ${batch.jobs.length} jobs under fixed (four slots) and dynamic. Counted pairs alternate the first policy.`,
     `Both limit each job to ${Number(memoryLimitBytes)} bytes. Each dynamic run starts with the same ${history.length} history entries.`,
     `Either run voids the pair at ≥${Number(rule.outsideCores)} outside cores for ≥${Number(rule.durationMs)} ms across ≥${Number(rule.minSamples)} consecutive intervals.`,
     "Void and aborted attempts are replaced. A memory kill always counts and fails the series.",
@@ -116,8 +117,9 @@ export function readSeries(file) {
 }
 
 export async function compare({ file, batch = new URL("./mixed.json", import.meta.url), history,
-  memoryLimitBytes = 14 * 1024 ** 3, pairs = 1 }, prepare) {
+  memoryLimitBytes = 14 * 1024 ** 3, pairs = 1, maxAttempts = pairs + 2 }, prepare) {
   if (!Number.isSafeInteger(pairs) || pairs < 1) throw new Error("Expected a positive pair count");
+  if (!Number.isSafeInteger(maxAttempts) || maxAttempts < 1) throw new Error("Expected a positive integer attempt limit");
   if (!Number.isSafeInteger(memoryLimitBytes) || memoryLimitBytes <= 0)
     throw new Error("Expected a positive memory limit in bytes");
   const input = readSeries(batch);
@@ -144,9 +146,11 @@ export async function compare({ file, batch = new URL("./mixed.json", import.met
   }
 
   // A partial attempt is already an abort (or a counted kill) on restart.
-  const end = Math.min(target, verdict(series).count + pairs);
-  while (verdict(series).count < end) {
-    const order = series.pairs.length % 2 ? ["dynamic", "fixed"] : policies;
+  let counted = verdict(series).count;
+  const end = Math.min(target, counted + pairs);
+  for (let attempts = 0; counted < end; attempts++) {
+    if (attempts === maxAttempts) return { ...series, attemptLimit: maxAttempts };
+    const order = counted % 2 ? ["dynamic", "fixed"] : policies;
     const pair = { first: order[0], kills: [] };
     series.pairs.push(pair);
     save();
@@ -161,6 +165,7 @@ export async function compare({ file, batch = new URL("./mixed.json", import.met
         }
       }, prepare);
     }
+    if (classify(pair, config.voidRule).counted) counted++;
   }
   return series;
 }

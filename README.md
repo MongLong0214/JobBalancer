@@ -109,10 +109,15 @@ node bench/compare.js report bench/results/series.json
 ```
 
 Each invocation adds up to the requested number of counted pairs and stops at
-ten total. Fixed goes first on odd attempts and dynamic on even attempts.
-Run one invocation at a time per file. After an interruption, use the same file
-and options. Completed pairs stay recorded. Incomplete attempts remain listed
-as aborted and get a replacement on resume.
+ten total. Fixed goes first on odd counted pairs and dynamic on even ones,
+so each goes first five times in a full series. Void and aborted attempts
+stay in the report. Their replacements use the same policy order.
+
+Each invocation allows `--pairs` plus two attempts by default (three for one
+pair). Use `--max-attempts N` with a positive integer to change the limit.
+If the limit stops the run early, the report says so. After a stop or
+interruption, run again with the same file and benchmark inputs to continue
+with a fresh attempt budget. Run one invocation at a time per file.
 
 The default batch is `bench/mixed.json`. Optional run arguments are `--batch FILE`,
 `--memory-limit-bytes N` (positive, default 14 GiB per job for both policies)
