@@ -6,6 +6,7 @@
   "name": "JobBalancer",
   "private": true,
   "scripts": {
+    "bench": "node bench/cli.js",
     "test": "node --test"
   },
   "type": "module",
