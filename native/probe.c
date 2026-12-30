@@ -1,0 +1,78 @@
+#include <inttypes.h>
+#include <libproc.h>
+#include <limits.h>
+#include <mach/mach_time.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/resource.h>
+#include <sys/sysctl.h>
+
+static void read_value(const char *name, void *value, size_t size) {
+    if (sysctlbyname(name, value, &size, NULL, 0)) {
+        perror(name);
+        exit(1);
+    }
+}
+
+typedef struct {
+    uint64_t footprint;
+    uint64_t ticks;
+} Usage;
+
+static uint64_t measure(pid_t pid, Usage *sum) {
+    struct rusage_info_v2 info;
+    if (proc_pid_rusage(pid, RUSAGE_INFO_V2, (rusage_info_t *)&info) ||
+        info.ri_proc_exit_abstime) return 0;
+
+    sum->footprint += info.ri_phys_footprint;
+    // Child times include children already reaped by this process.
+    sum->ticks += info.ri_user_time + info.ri_system_time +
+                  info.ri_child_user_time + info.ri_child_system_time;
+
+    pid_t *children = NULL;
+    int bytes = 16 * sizeof(pid_t), used;
+    for (;;) {
+        children = realloc(children, bytes);
+        if (!children) exit(1);
+        used = proc_listpids(PROC_PPID_ONLY, pid, children, bytes);
+        if (used < bytes) break;
+        bytes *= 2;
+    }
+    for (int i = 0; i < used / (int)sizeof(pid_t); ++i)
+        if (children[i] > 0) measure(children[i], sum);
+    free(children);
+    return info.ri_proc_start_abstime;
+}
+
+int main(int argc, char **argv) {
+    int cores, performance, level, pressure;
+    uint64_t memory;
+    struct xsw_usage swap;
+    mach_timebase_info_data_t scale;
+    if (mach_timebase_info(&scale) != KERN_SUCCESS) return 1;
+    read_value("hw.physicalcpu", &cores, sizeof(cores));
+    size_t size = sizeof(performance);
+    if (sysctlbyname("hw.perflevel0.physicalcpu", &performance, &size, NULL, 0))
+        performance = cores;
+    read_value("hw.memsize", &memory, sizeof(memory));
+    read_value("kern.memorystatus_level", &level, sizeof(level));
+    read_value("kern.memorystatus_vm_pressure_level", &pressure, sizeof(pressure));
+    read_value("vm.swapusage", &swap, sizeof(swap));
+
+    printf("{\"performanceCores\":%d,\"efficiencyCores\":%d,\"memoryBytes\":%" PRIu64
+           ",\"memoryLevel\":%d,\"pressureLevel\":%d,\"swapBytes\":%" PRIu64 ",\"processes\":[",
+           performance, cores - performance, memory, level, pressure, (uint64_t)swap.xsu_used);
+    for (int i = 1; i < argc; ++i) {
+        char *end;
+        long pid = strtol(argv[i], &end, 10);
+        if (*end || pid <= 0 || pid > INT_MAX) return 1;
+        Usage sum = {0};
+        uint64_t birth = measure((pid_t)pid, &sum);
+        double cpu_ms = (double)sum.ticks * scale.numer / scale.denom / 1e6;
+        printf("%s{\"pid\":%ld,\"startTime\":%" PRIu64 ",\"alive\":%s,"
+               "\"footprintBytes\":%" PRIu64 ",\"cpuMs\":%.6f}",
+               i == 1 ? "" : ",", pid, birth, birth ? "true" : "false", sum.footprint, cpu_ms);
+    }
+    puts("]}");
+    return 0;
+}
