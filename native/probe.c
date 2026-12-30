@@ -59,23 +59,32 @@ static void print_ancestors(pid_t pid) {
 }
 
 int main(int argc, char **argv) {
-    int cores, performance, level, pressure;
+    int cores, perflevels, level, pressure;
     uint64_t memory;
     struct xsw_usage swap;
     mach_timebase_info_data_t scale;
     if (mach_timebase_info(&scale) != KERN_SUCCESS) return 1;
     read_value("hw.physicalcpu", &cores, sizeof(cores));
-    size_t size = sizeof(performance);
-    if (sysctlbyname("hw.perflevel0.physicalcpu", &performance, &size, NULL, 0))
-        performance = cores;
+    size_t size = sizeof(perflevels);
+    // Macs without performance levels print none.
+    if (sysctlbyname("hw.nperflevels", &perflevels, &size, NULL, 0)) perflevels = 0;
     read_value("hw.memsize", &memory, sizeof(memory));
     read_value("kern.memorystatus_level", &level, sizeof(level));
     read_value("kern.memorystatus_vm_pressure_level", &pressure, sizeof(pressure));
     read_value("vm.swapusage", &swap, sizeof(swap));
 
-    printf("{\"performanceCores\":%d,\"efficiencyCores\":%d,\"memoryBytes\":%" PRIu64
-           ",\"memoryLevel\":%d,\"pressureLevel\":%d,\"swapBytes\":%" PRIu64 ",\"processes\":[",
-           performance, cores - performance, memory, level, pressure, (uint64_t)swap.xsu_used);
+    printf("{\"cores\":%d,\"levels\":[", cores);
+    for (int i = 0; i < perflevels; ++i) {
+        char key[64], name[256];
+        int count;
+        snprintf(key, sizeof(key), "hw.perflevel%d.name", i);
+        read_value(key, name, sizeof(name));
+        snprintf(key, sizeof(key), "hw.perflevel%d.physicalcpu", i);
+        read_value(key, &count, sizeof(count));
+        printf("%s{\"name\":\"%s\",\"cores\":%d}", i ? "," : "", name, count);
+    }
+    printf("],\"memoryBytes\":%" PRIu64 ",\"memoryLevel\":%d,\"pressureLevel\":%d,\"swapBytes\":%" PRIu64
+           ",\"processes\":[", memory, level, pressure, (uint64_t)swap.xsu_used);
     for (int i = 1; i < argc; ++i) {
         char *end;
         long pid = strtol(argv[i], &end, 10);

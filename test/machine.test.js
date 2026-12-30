@@ -9,12 +9,22 @@ import { machineReader } from "../engine/machine.js";
 
 const GiB = 1024 ** 3;
 const desktop = {
-  performanceCores: 8, efficiencyCores: 4, memoryBytes: 51539607552,
-  memoryLevel: 79, pressureLevel: 1, swapBytes: 5068947456,
+  cores: 12, levels: [{ name: "Performance", cores: 8 }, { name: "Efficiency", cores: 4 }],
+  memoryBytes: 51539607552, memoryLevel: 79, pressureLevel: 1, swapBytes: 5068947456,
 };
+// No performance levels, little memory.
 const small = {
-  performanceCores: 2, efficiencyCores: 0, memoryBytes: 4 * GiB,
-  memoryLevel: 25, pressureLevel: 1, swapBytes: GiB,
+  cores: 2, levels: [], memoryBytes: 4 * GiB, memoryLevel: 25, pressureLevel: 1, swapBytes: GiB,
+};
+// A second level that is not Efficiency.
+const twoPerformanceLevels = {
+  cores: 10, levels: [{ name: "Super", cores: 4 }, { name: "Performance", cores: 6 }],
+  memoryBytes: 32 * GiB, memoryLevel: 60, pressureLevel: 1, swapBytes: 0,
+};
+const threeLevels = {
+  cores: 18,
+  levels: [{ name: "Super", cores: 6 }, { name: "Performance", cores: 8 }, { name: "Efficiency", cores: 4 }],
+  memoryBytes: 128 * GiB, memoryLevel: 90, pressureLevel: 1, swapBytes: 0,
 };
 
 test("machine capacity uses physical cores and the kernel's available percentage", () => {
@@ -26,6 +36,26 @@ test("machine capacity uses physical cores and the kernel's available percentage
     performanceCores: 2, efficiencyCores: 0, cores: 2,
     memoryBytes: 4 * GiB, freeBytes: GiB,
   });
+});
+
+test("only levels named Efficiency are efficiency cores", () => {
+  const types = reading => {
+    const { performanceCores, efficiencyCores, cores } = machineReader()(reading);
+    return [performanceCores, efficiencyCores, cores];
+  };
+  assert.deepEqual(types(desktop), [8, 4, 12]);
+  assert.deepEqual(types(small), [2, 0, 2]);
+  assert.deepEqual(types(twoPerformanceLevels), [10, 0, 10]);
+  assert.deepEqual(types(threeLevels), [14, 4, 18]);
+});
+
+test("swap growth counts from the lowest value in the window", () => {
+  const read = machineReader();
+  const free = (now, swapBytes) => read({ ...desktop, swapBytes }, now).freeBytes;
+  const available = Math.floor(48 * GiB * 0.79);
+  assert.equal(free(0, 10 * GiB), available);
+  assert.equal(free(1000, 4 * GiB), available);
+  assert.equal(free(2000, 9 * GiB), available - 5 * GiB);
 });
 
 test("only positive swap growth within ten minutes reduces available memory", () => {
@@ -56,7 +86,10 @@ test("the macOS probe measures a process tree and excludes zombies", {
   const sample = (...pids) => JSON.parse(execFileSync(probe, pids.map(String)));
   const machine = sample();
   assert.equal(machine.memoryBytes, totalmem());
-  assert.ok(machine.performanceCores > 0 && machine.efficiencyCores >= 0);
+  assert.ok(machine.cores > 0 && machine.levels.every(level => level.name && level.cores > 0));
+  if (machine.levels.length)
+    assert.equal(machine.levels.reduce((total, level) => total + level.cores, 0), machine.cores);
+  assert.equal(machineReader()(machine).cores, machine.cores);
   assert.ok(machine.memoryLevel >= 0 && machine.memoryLevel <= 100);
   assert.ok(machine.pressureLevel > 0 && machine.swapBytes >= 0);
   assert.deepEqual(machine.processes, []);
