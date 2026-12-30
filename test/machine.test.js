@@ -79,6 +79,8 @@ test("the macOS probe measures a process tree and excludes zombies", {
   assert.ok(tree.alive && tree.startTime > 0);
   assert.equal(sample(process.pid).processes[0].startTime, tree.startTime);
   assert.ok(leaf.alive && leaf.footprintBytes > 0 && leaf.cpuMs > 0);
+  assert.deepEqual(leaf.ancestors.slice(0, 2), [process.pid, process.ppid]);
+  assert.deepEqual(tree.ancestors, leaf.ancestors.slice(1));
   assert.ok(tree.footprintBytes > leaf.footprintBytes && tree.cpuMs > leaf.cpuMs);
   assert.equal(dead.alive, false);
 });

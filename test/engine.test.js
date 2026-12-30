@@ -242,6 +242,24 @@ test("a running command continues exactly once when its coordinator dies", async
   assert.equal(readFileSync(file, "utf8"), "started\n");
 });
 
+test("commands nested in running jobs start at once and are not jobs of their own", {
+  skip: process.platform !== "darwin",
+}, async t => {
+  const { launch, start, status } = fixture(t);
+  await launch();
+  const jobs = Array.from({ length: 4 }, () =>
+    start(run("sh", "-c", '"$0" run -- sh -c "echo inner; exec cat"; exit $?', client)));
+  let started = 0;
+  for (const job of jobs) job.stdout.once("data", () => started++);
+  await until(() => started === 4);
+  const { running, waiting } = status("json");
+  assert.deepEqual(new Set(running.map(job => job.pid)), new Set(jobs.map(job => job.pid)));
+  assert.deepEqual(waiting, []);
+  const done = jobs.map(output);
+  for (const job of jobs) job.stdin.end();
+  for (const result of await Promise.all(done)) assert.equal(result.status, 0);
+});
+
 test("status reports a missing coordinator on stderr", t => {
   const { sync } = fixture(t);
   for (const command of [[client, "status"], [client, "status", "--json"]]) {
@@ -263,21 +281,23 @@ test("status and JSON show the same resources and queue in arrival order", async
   await until(() => {
     const { running, waiting } = status("json");
     return waiting.length === 2 && waiting.every(job => job.reason.includes("four slots")) &&
-      (process.platform !== "darwin" || running.every(job => job.memoryBytes > 0));
+      (process.platform !== "darwin" || running.every(job => job.memoryBytes > 0 && job.coresInUse !== null));
   });
   const { running, waiting } = status("json");
   const text = status();
   assert.deepEqual(new Set(running.map(job => job.pid)), new Set(active.map(child => child.pid)));
   assert.match(text, /Running \(4\)/);
   for (const job of running) {
-    assert.equal(job.cores, 4);
-    assert.ok(text.includes(job.pid + "  " + job.command + "  (4 cores, "));
+    assert.ok(!("cores" in job));
+    assert.ok(text.includes(job.pid + "  " + job.command + "  ("));
     if (process.platform === "darwin") {
-      assert.ok(job.memoryBytes > 0);
-      assert.match(text, /[0-9.]+ MiB/);
+      // Idle cat, measured rather than granted.
+      assert.ok(job.memoryBytes > 0 && job.coresInUse >= 0 && job.coresInUse < 0.5);
+      assert.match(text, /\([0-9.]+ cores in use, [0-9.]+ MiB\)/);
     } else {
       assert.equal(job.memoryBytes, null);
-      assert.match(text, /memory unavailable/);
+      assert.equal(job.coresInUse, null);
+      assert.match(text, /\(cores in use unknown, memory unavailable\)/);
     }
   }
   assert.deepEqual(waiting.map(job => job.pid), [first.pid, second.pid]);
@@ -314,9 +334,16 @@ test("status answers from the last snapshot while a probe is blocked", {
     'exec build/probe "$@"',
   ].join("\n"), { mode: 0o755 });
   await launch([process.execPath, "--preserve-symlinks-main", join(dir, "engine/coordinator.js")]);
-  const active = start(run("sh", "-c", "echo ready; exec cat"));
+  // One busy core, so cores in use is measured from CPU time.
+  const active = start(run("sh", "-c", "echo ready; while :; do :; done"));
   await once(active.stdout, "data");
-  await until(() => status("json").running[0]?.memoryBytes > 0);
+  // Unknown until two samples after go.
+  assert.equal(status("json").running[0].coresInUse, null);
+  assert.match(status(), /\(cores in use unknown, /);
+  await until(() => {
+    const [job] = status("json").running;
+    return job.memoryBytes > 0 && job.coresInUse > 0.5 && job.coresInUse < 1.5;
+  });
   const gate = join(dir, "block");
   writeFileSync(gate, "");
   await until(() => existsSync(join(dir, "probing")));
@@ -327,7 +354,7 @@ test("status answers from the last snapshot while a probe is blocked", {
     assert.equal(cached.pid, active.pid);
     assert.ok(cached.memoryBytes > 0);
     const memory = (cached.memoryBytes / 1024 ** 2).toFixed(1);
-    assert.ok(status().includes(`4 cores, ${memory} MiB`));
+    assert.ok(status().includes(`(${cached.coresInUse.toFixed(1)} cores in use, ${memory} MiB)`));
   } finally {
     unlinkSync(gate);
   }

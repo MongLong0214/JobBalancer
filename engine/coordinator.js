@@ -53,9 +53,10 @@ async function schedule() {
     return;
   }
   probeFailed = false;
+  const time = performance.now();
   const { machine, processes } = snapshot;
   for (const [index, job] of jobs.entries()) {
-    const { alive, startTime, footprintBytes } = processes[index];
+    const { alive, startTime, footprintBytes, cpuMs, ancestors } = processes[index];
     if (!alive || (job.startTime !== undefined && startTime !== job.startTime)) {
       job.gone = true;
       job.socket?.destroy();
@@ -63,13 +64,18 @@ async function schedule() {
     }
     job.startTime = startTime;
     job.id = job.pid + ":" + startTime;
+    job.ancestors = ancestors;
     job.footprintBytes = footprintBytes;
+    // Cores in use: CPU time of the process tree between two samples.
+    if (job.cpu) job.coresInUse = Math.max(0, (cpuMs - job.cpu.ms) / (time - job.cpu.time));
+    if (cpuMs !== undefined) job.cpu = { ms: cpuMs, time };
   }
   running = running.filter(job => !job.gone);
   waiting = waiting.filter(job => {
     if (job.gone || job.socket.destroyed) return false;
     // The connection can fail after we send go but before the client reads it.
-    if (!running.some(active => active.id === job.id)) return true;
+    // A command started inside a running job already counts in that job's process tree.
+    if (!running.some(active => active.id === job.id || job.ancestors?.includes(active.pid))) return true;
     job.socket.end("go\n");
     return false;
   });
@@ -82,7 +88,8 @@ async function schedule() {
     delete job.socket;
     job.cores = cores;
     // The sample before go measured the waiting client.
-    job.footprintBytes = null;
+    job.footprintBytes = job.coresInUse = null;
+    delete job.cpu;
     running.push(job);
   }
   sampling = false;
@@ -92,7 +99,9 @@ async function schedule() {
 function status(format) {
   const describe = ({ pid, args }) => ({ pid, command: args.join(" ").replace(/\p{Cc}/gu, " ") });
   const active = running.map(job => ({
-    ...describe(job), cores: job.cores, memoryBytes: job.footprintBytes ?? null,
+    ...describe(job),
+    coresInUse: job.coresInUse == null ? null : Math.round(job.coresInUse * 100) / 100,
+    memoryBytes: job.footprintBytes ?? null,
   }));
   const queue = waiting.map(job => ({
     ...describe(job),
@@ -100,9 +109,10 @@ function status(format) {
   }));
   if (format === "json") return JSON.stringify({ running: active, waiting: queue }) + "\n";
   const lines = [`Running (${active.length})`];
-  for (const { pid, command, cores, memoryBytes } of active) {
+  for (const { pid, command, coresInUse, memoryBytes } of active) {
+    const cores = coresInUse === null ? "cores in use unknown" : coresInUse.toFixed(1) + " cores in use";
     const memory = memoryBytes === null ? "memory unavailable" : (memoryBytes / 1024 ** 2).toFixed(1) + " MiB";
-    lines.push(`  ${pid}  ${command}  (${cores} cores, ${memory})`);
+    lines.push(`  ${pid}  ${command}  (${cores}, ${memory})`);
   }
   lines.push(`Waiting (${queue.length})`);
   for (const { pid, command, reason } of queue)

@@ -44,6 +44,20 @@ static uint64_t measure(pid_t pid, Usage *sum) {
     return info.ri_proc_start_abstime;
 }
 
+// Parent, grandparent and so on, so the coordinator can tell nested commands.
+static void print_ancestors(pid_t pid) {
+    struct proc_bsdshortinfo info;
+    const char *separator = "";
+    fputs(",\"ancestors\":[", stdout);
+    while (proc_pidinfo(pid, PROC_PIDT_SHORTBSDINFO, 0, &info, sizeof(info)) == sizeof(info) &&
+           info.pbsi_ppid > 0) {
+        pid = (pid_t)info.pbsi_ppid;
+        printf("%s%d", separator, pid);
+        separator = ",";
+    }
+    putchar(']');
+}
+
 int main(int argc, char **argv) {
     int cores, performance, level, pressure;
     uint64_t memory;
@@ -70,8 +84,10 @@ int main(int argc, char **argv) {
         uint64_t birth = measure((pid_t)pid, &sum);
         double cpu_ms = (double)sum.ticks * scale.numer / scale.denom / 1e6;
         printf("%s{\"pid\":%ld,\"startTime\":%" PRIu64 ",\"alive\":%s,"
-               "\"footprintBytes\":%" PRIu64 ",\"cpuMs\":%.6f}",
+               "\"footprintBytes\":%" PRIu64 ",\"cpuMs\":%.6f",
                i == 1 ? "" : ",", pid, birth, birth ? "true" : "false", sum.footprint, cpu_ms);
+        print_ancestors((pid_t)pid);
+        putchar('}');
     }
     puts("]}");
     return 0;
