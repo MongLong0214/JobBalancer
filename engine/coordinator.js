@@ -37,11 +37,23 @@ async function sample(pids) {
 // Take one snapshot at a time. Requests arriving during a probe need a new
 // identity check, even if their pid happens to appear in the old snapshot.
 let sampling = false;
+let probeFailed = false;
 async function schedule() {
   if (sampling || !(running.length || waiting.length)) return;
   sampling = true;
   const jobs = [...running, ...waiting];
-  const { machine, processes } = await sample(jobs.map(job => job.pid));
+  let snapshot;
+  try {
+    snapshot = await sample(jobs.map(job => job.pid));
+  } catch {
+    // Retain the last snapshot for status. Stop heartbeats until a good
+    // sample so a broken probe cannot hold a command indefinitely.
+    probeFailed = true;
+    sampling = false;
+    return;
+  }
+  probeFailed = false;
+  const { machine, processes } = snapshot;
   for (const [index, job] of jobs.entries()) {
     const { alive, startTime, footprintBytes } = processes[index];
     if (!alive || (job.startTime !== undefined && startTime !== job.startTime)) {
@@ -69,10 +81,33 @@ async function schedule() {
     job.socket.end("go\n");
     delete job.socket;
     job.cores = cores;
+    // The sample before go measured the waiting client.
+    job.footprintBytes = null;
     running.push(job);
   }
   sampling = false;
   if (waiting.some(job => !job.id)) schedule();
+}
+
+function status(format) {
+  const describe = ({ pid, args }) => ({ pid, command: args.join(" ").replace(/\p{Cc}/gu, " ") });
+  const active = running.map(job => ({
+    ...describe(job), cores: job.cores, memoryBytes: job.footprintBytes ?? null,
+  }));
+  const queue = waiting.map(job => ({
+    ...describe(job),
+    reason: job.id ? "All four slots are in use." : "Checking the process before it starts.",
+  }));
+  if (format === "json") return JSON.stringify({ running: active, waiting: queue }) + "\n";
+  const lines = [`Running (${active.length})`];
+  for (const { pid, command, cores, memoryBytes } of active) {
+    const memory = memoryBytes === null ? "memory unavailable" : (memoryBytes / 1024 ** 2).toFixed(1) + " MiB";
+    lines.push(`  ${pid}  ${command}  (${cores} cores, ${memory})`);
+  }
+  lines.push(`Waiting (${queue.length})`);
+  for (const { pid, command, reason } of queue)
+    lines.push(`  ${pid}  ${command}  ${reason}`);
+  return lines.join("\n") + "\n";
 }
 
 function request(socket, fields) {
@@ -109,7 +144,10 @@ const server = createServer(socket => {
     if (data.at(-1) !== 0) return;
     const fields = data.toString().split("\0");
     fields.pop();
-    if (fields.length >= 4) request(socket, fields);
+    if (fields[0] === "status" && fields.length === 2) {
+      socket.removeAllListeners("data");
+      socket.end(status(fields[1]));
+    } else if (fields.length >= 4) request(socket, fields);
   });
 });
 
@@ -140,5 +178,6 @@ async function listen() {
 await listen();
 setInterval(schedule, 1000);
 setInterval(() => {
+  if (probeFailed) return;
   for (const { socket } of waiting) socket.write("wait\n");
 }, 500);

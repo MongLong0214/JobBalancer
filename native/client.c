@@ -128,7 +128,37 @@ static void await_go(char **argv) {
     }
 }
 
+static int status(int json) {
+    int64_t deadline = now_ms() + TIMEOUT_MS;
+    int fd = dial(deadline);
+    if (fd >= 0) {
+        char buffer[4096];
+        int length = snprintf(buffer, sizeof(buffer), "status%c%s", 0, json ? "json" : "text");
+        int sent = send_request(fd, buffer, length + 1, deadline);
+        int received = 0;
+        while (sent > 0 && ready(fd, POLLIN, deadline) > 0) {
+            ssize_t n = recv(fd, buffer, sizeof(buffer), 0);
+            if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+            if (n == 0 && received) {
+                close(fd);
+                return fflush(stdout) != 0;
+            }
+            if (n <= 0) break;
+            if (fwrite(buffer, 1, n, stdout) != (size_t)n) return 1;
+            received = 1;
+        }
+        close(fd);
+    }
+    fputs("jobbalancer: coordinator unavailable\n", stderr);
+    return 1;
+}
+
 int main(int argc, char **argv) {
+    if (argc >= 2 && !strcmp(argv[1], "status")) {
+        if (argc == 2) return status(0);
+        if (argc == 3 && !strcmp(argv[2], "--json")) return status(1);
+        return 2;
+    }
     if (argc < 3 || strcmp(argv[1], "run")) return 2;
     argv += 2;
     if (!strcmp(argv[0], "--")) ++argv;

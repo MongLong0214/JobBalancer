@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import {
+  existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync,
+} from "node:fs";
 import { createConnection, createServer } from "node:net";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { before, test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 
@@ -13,10 +15,14 @@ const run = (...args) => [client, "run", "--", ...args];
 
 before(() => execFileSync("npm", ["run", "build"]));
 
-function fixture(t) {
+function fixture(t, useHome = false) {
   const dir = mkdtempSync("build/state-");
   const env = { ...process.env, JOBBALANCER_STATE_DIR: dir, TEST_VALUE: "one two" };
-  const path = join(dir, "socket");
+  if (useHome) {
+    delete env.JOBBALANCER_STATE_DIR;
+    env.HOME = resolve(dir);
+  }
+  const path = join(useHome ? join(dir, ".jobbalancer") : dir, "socket");
   const children = new Set();
   t.after(async () => {
     await Promise.all([...children].map(stop));
@@ -51,7 +57,13 @@ function fixture(t) {
     if (error) throw error;
     return { status, signal, stdout, stderr };
   }
-  return { dir, path, env, start, launch, sync };
+  function status(format) {
+    const result = sync(format === "json" ? [client, "status", "--json"] : [client, "status"]);
+    assert.equal(result.status, 0, result.stderr.toString());
+    assert.equal(result.stderr.length, 0);
+    return format === "json" ? JSON.parse(result.stdout) : result.stdout.toString();
+  }
+  return { dir, path, start, launch, sync, status };
 }
 
 async function stop(child) {
@@ -208,4 +220,97 @@ test("a running command continues exactly once when its coordinator dies", async
   child.stdin.end("finish\n");
   assert.equal((await done).status, 0);
   assert.equal(readFileSync(file, "utf8"), "started\n");
+});
+
+test("status reports a missing coordinator on stderr", t => {
+  const { sync } = fixture(t);
+  for (const command of [[client, "status"], [client, "status", "--json"]]) {
+    const result = sync(command);
+    assert.equal(result.status, 1);
+    assert.equal(result.stdout.length, 0);
+    assert.match(result.stderr.toString(), /^[^\n]+\n$/);
+  }
+});
+
+test("status and JSON show the same resources and queue in arrival order", async t => {
+  const { launch, start, status } = fixture(t, true);
+  await launch();
+  assert.deepEqual(status("json"), { running: [], waiting: [] });
+  const active = await occupy(start);
+  const first = start(run("sh", "-c", "exec cat", "first"));
+  await until(() => status("json").waiting.length === 1);
+  const second = start(run("sh", "-c", "exec cat", "second"));
+  await until(() => {
+    const { running, waiting } = status("json");
+    return waiting.length === 2 && waiting.every(job => job.reason.includes("four slots")) &&
+      (process.platform !== "darwin" || running.every(job => job.memoryBytes > 0));
+  });
+  const { running, waiting } = status("json");
+  const text = status();
+  assert.deepEqual(new Set(running.map(job => job.pid)), new Set(active.map(child => child.pid)));
+  assert.match(text, /Running \(4\)/);
+  for (const job of running) {
+    assert.equal(job.cores, 4);
+    assert.ok(text.includes(job.pid + "  " + job.command + "  (4 cores, "));
+    if (process.platform === "darwin") {
+      assert.ok(job.memoryBytes > 0);
+      assert.match(text, /[0-9.]+ MiB/);
+    } else {
+      assert.equal(job.memoryBytes, null);
+      assert.match(text, /memory unavailable/);
+    }
+  }
+  assert.deepEqual(waiting.map(job => job.pid), [first.pid, second.pid]);
+  assert.match(text, /Waiting \(2\)/);
+  assert.ok(text.indexOf("first") < text.indexOf("second"));
+  for (const { pid, command, reason } of waiting) {
+    assert.equal(reason, "All four slots are in use.");
+    assert.ok(text.includes(pid + "  " + command + "  " + reason));
+  }
+
+  const cancelled = start(run("cat"));
+  await until(() => status("json").waiting.length === 3);
+  await stop(cancelled);
+  await until(() => status("json").waiting.length === 2);
+  active[0].stdin.end();
+  await until(() => status("json").running.some(job => job.pid === first.pid));
+  assert.deepEqual(status("json").waiting.map(job => job.pid), [second.pid]);
+});
+
+test("status answers from the last snapshot while a probe is blocked", {
+  skip: process.platform !== "darwin",
+}, async t => {
+  const { dir, launch, start, status } = fixture(t);
+  // Give this coordinator a private probe so no other reader has to wait.
+  for (const name of ["engine", "bench"]) symlinkSync(resolve(name), join(dir, name));
+  mkdirSync(join(dir, "build"));
+  writeFileSync(join(dir, "build", "probe"), [
+    "#!/bin/sh",
+    'if test -f "$JOBBALANCER_STATE_DIR/block"; then',
+    '  touch "$JOBBALANCER_STATE_DIR/probing"',
+    '  while test -f "$JOBBALANCER_STATE_DIR/block"; do sleep 0.05; done',
+    '  exit 1',
+    "fi",
+    'exec build/probe "$@"',
+  ].join("\n"), { mode: 0o755 });
+  await launch([process.execPath, "--preserve-symlinks-main", join(dir, "engine/coordinator.js")]);
+  const active = start(run("sh", "-c", "echo ready; exec cat"));
+  await once(active.stdout, "data");
+  await until(() => status("json").running[0]?.memoryBytes > 0);
+  const gate = join(dir, "block");
+  writeFileSync(gate, "");
+  await until(() => existsSync(join(dir, "probing")));
+  const next = start(run("cat"));
+  try {
+    await until(() => status("json").waiting[0]?.pid === next.pid);
+    const [cached] = status("json").running;
+    assert.equal(cached.pid, active.pid);
+    assert.ok(cached.memoryBytes > 0);
+    const memory = (cached.memoryBytes / 1024 ** 2).toFixed(1);
+    assert.ok(status().includes(`4 cores, ${memory} MiB`));
+  } finally {
+    unlinkSync(gate);
+  }
+  // A failed sample leaves the snapshot intact until the next healthy one.
+  await until(() => status("json").running.some(job => job.pid === next.pid));
 });
