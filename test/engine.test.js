@@ -148,21 +148,35 @@ test("a missing coordinator does not delay execution or add output", t => {
   }
 });
 
+test("wrong usage exits 2 with one usage line on stderr", t => {
+  const { sync } = fixture(t);
+  for (const args of [[], ["run"], ["run", "--"], ["status", "--text"], ["status", "--json", "x"], ["start"]]) {
+    const result = sync([client, ...args]);
+    assert.equal(result.status, 2);
+    assert.equal(result.stdout.length, 0);
+    assert.match(result.stderr.toString(), /^usage: [^\n]+\n$/);
+  }
+});
+
 test("silence, unread requests and lost connections time out, but heartbeats keep a job waiting",
   { timeout: 20000 }, async t => {
-    await Promise.all(["silent", "unread", "lost", "heartbeat"].map(async mode => {
+    const modes = ["silent", "unread", "lost", "repeated", "heartbeat", "recovered"];
+    await Promise.all(modes.map(async mode => {
       const { path, start, sync } = fixture(t);
-      const sockets = new Set();
+      const sockets = [];
       const server = createServer({ pauseOnConnect: mode === "unread" }, socket => {
-        sockets.add(socket);
+        const nth = sockets.push(socket);
         if (mode === "lost") server.close();
         socket.on("error", () => socket.destroy());
-        if (mode !== "unread") socket.once("data", () => {
-          if (mode === "lost") socket.end("wait\n");
-          if (mode === "heartbeat") {
+        if (mode === "silent" || mode === "unread") return;
+        socket.once("data", () => {
+          // "recovered": one loss, then a connection that stays up for 10.5 s and drops.
+          if (mode === "heartbeat" || (mode === "recovered" && nth === 2)) {
             const timer = setInterval(() => socket.write("wait\n"), 500);
             socket.once("close", () => clearInterval(timer));
-            setTimeout(() => socket.end("go\n"), 10500);
+            setTimeout(() => mode === "heartbeat" ? socket.end("go\n") : socket.destroy(), 10500);
+          } else {
+            socket.end(mode === "recovered" && nth === 3 ? "go\n" : "wait\n");
           }
         });
       });
@@ -174,9 +188,15 @@ test("silence, unread requests and lost connections time out, but heartbeats kee
       const command = ["printf", "%s", "x".repeat(16000)];
       const direct = sync(command);
       const startTime = performance.now();
-      assert.deepEqual(await output(start(run(...command))), direct);
-      assert.equal(sockets.size, 1);
-      assert.ok(performance.now() - startTime >= (mode === "heartbeat" ? 10450 : 9900));
+      assert.deepEqual(await output(start(run(...command), { timeout: 15000 })), direct);
+      const elapsed = performance.now() - startTime;
+      if (mode === "repeated") {
+        // Each reconnect answers wait and drops again: the first loss still starts the clock.
+        assert.ok(sockets.length > 2 && elapsed < 11500, `${sockets.length} connections, ${elapsed} ms`);
+      } else {
+        assert.equal(sockets.length, mode === "recovered" ? 3 : 1);
+      }
+      assert.ok(elapsed >= (mode === "heartbeat" || mode === "recovered" ? 10450 : 9900));
     }));
   });
 

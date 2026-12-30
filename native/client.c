@@ -91,6 +91,8 @@ static size_t describe(char *request, char **argv) {
     return header + used;
 }
 
+// After a lost connection the command starts within 10 s, unless a later
+// connection stays up for 10 s: replies on short connections do not extend it.
 static void await_go(char **argv) {
     char request[REQUEST_SIZE];
     size_t size = describe(request, argv);
@@ -100,6 +102,7 @@ static void await_go(char **argv) {
         int fd = dial(deadline);
         if (fd < 0 && !retry_until) return;
         if (fd >= 0) {
+            int64_t connected = now_ms();
             int result = send_request(fd, request, size, deadline);
             char line[16];
             size_t used = 0;
@@ -113,15 +116,12 @@ static void await_go(char **argv) {
                     close(fd);
                     return;
                 }
-                if (!strcmp(line, "wait\n")) {
-                    retry_until = 0;
-                    deadline = now_ms() + TIMEOUT_MS;
-                }
+                if (!strcmp(line, "wait\n")) deadline = now_ms() + TIMEOUT_MS;
                 used = 0;
             }
             close(fd);
             if (result == 0) return;
-            if (!retry_until) retry_until = now_ms() + TIMEOUT_MS;
+            if (!retry_until || now_ms() - connected >= TIMEOUT_MS) retry_until = now_ms() + TIMEOUT_MS;
         }
         if (now_ms() >= retry_until) return;
         poll(NULL, 0, 100);
@@ -153,16 +153,21 @@ static int status(int json) {
     return 1;
 }
 
+static int usage(void) {
+    fputs("usage: jobbalancer run [--] <command> [<argument>...] | jobbalancer status [--json]\n", stderr);
+    return 2;
+}
+
 int main(int argc, char **argv) {
     if (argc >= 2 && !strcmp(argv[1], "status")) {
         if (argc == 2) return status(0);
         if (argc == 3 && !strcmp(argv[2], "--json")) return status(1);
-        return 2;
+        return usage();
     }
-    if (argc < 3 || strcmp(argv[1], "run")) return 2;
+    if (argc < 3 || strcmp(argv[1], "run")) return usage();
     argv += 2;
     if (!strcmp(argv[0], "--")) ++argv;
-    if (!argv[0]) return 2;
+    if (!argv[0]) return usage();
 
     await_go(argv);
     execvp(argv[0], argv);
