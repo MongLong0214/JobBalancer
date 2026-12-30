@@ -1,0 +1,211 @@
+import assert from "node:assert/strict";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { createConnection, createServer } from "node:net";
+import { join } from "node:path";
+import { before, test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+
+const client = "build/jobbalancer";
+const coordinator = [process.execPath, "engine/coordinator.js"];
+const run = (...args) => [client, "run", "--", ...args];
+
+before(() => execFileSync("npm", ["run", "build"]));
+
+function fixture(t) {
+  const dir = mkdtempSync("build/state-");
+  const env = { ...process.env, JOBBALANCER_STATE_DIR: dir, TEST_VALUE: "one two" };
+  const path = join(dir, "socket");
+  const children = new Set();
+  t.after(async () => {
+    await Promise.all([...children].map(stop));
+    rmSync(dir, { recursive: true });
+  });
+  function start([file, ...args], options = {}) {
+    const child = spawn(file, args, { env, timeout: 25000, ...options });
+    children.add(child);
+    child.once("close", () => children.delete(child));
+    return child;
+  }
+  async function launch(command = coordinator) {
+    const child = start(command, { stdio: ["ignore", "ignore", "inherit"] });
+    await until(async () => {
+      assert.equal(child.exitCode, null);
+      const socket = createConnection(path);
+      try {
+        await once(socket, "connect");
+        return true;
+      } catch {
+        return false;
+      } finally {
+        socket.destroy();
+      }
+    });
+    return child;
+  }
+  function sync([file, ...args]) {
+    const { error, status, signal, stdout, stderr } = spawnSync(file, args, {
+      env, maxBuffer: 8 * 1024 ** 2, timeout: 5000,
+    });
+    if (error) throw error;
+    return { status, signal, stdout, stderr };
+  }
+  return { dir, path, env, start, launch, sync };
+}
+
+async function stop(child) {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  const exit = once(child, "close");
+  child.kill("SIGKILL");
+  await exit;
+}
+
+async function until(predicate) {
+  const end = performance.now() + 5000;
+  while (!await predicate()) {
+    assert.ok(performance.now() < end, "timed out waiting for condition");
+    await delay(20);
+  }
+}
+
+async function output(child) {
+  const stdout = [], stderr = [];
+  child.stdout.on("data", chunk => stdout.push(chunk));
+  child.stderr.on("data", chunk => stderr.push(chunk));
+  const [status, signal] = await once(child, "close");
+  return { status, signal, stdout: Buffer.concat(stdout), stderr: Buffer.concat(stderr) };
+}
+
+async function occupy(start) {
+  const jobs = Array.from({ length: 4 }, () => start(run("sh", "-c", "echo ready; exec cat")));
+  await Promise.all(jobs.map(job => once(job.stdout, "data")));
+  return jobs;
+}
+
+test("run preserves large output, binary data, exit codes and fatal signals", async t => {
+  const { launch, sync } = fixture(t);
+  await launch();
+  for (const command of [
+    [process.execPath, "-e", "process.stdout.write('a'.repeat(3e6)); process.stderr.write('b'.repeat(2e6))"],
+    [process.execPath, "-e", "process.stdout.write(Buffer.from([0,255,10,128,0]))"],
+    ["sh", "-c", "echo failure >&2; exit 42"],
+    ["sh", "-c", "kill -TERM $$"],
+    ["printf", "%s", "", "a b", "z".repeat(16000), "last"],
+  ]) {
+    assert.deepEqual(sync(run(...command)), sync(command));
+  }
+});
+
+test("run preserves limits, descriptors, environment, signal dispositions and mask", async t => {
+  const { dir, launch, sync } = fixture(t);
+  await launch();
+  const helper = join(dir, "inheritance");
+  execFileSync("cc", ["test/inheritance.c", "-o", helper]);
+  const direct = sync([helper, helper]);
+  assert.equal(direct.status, 0);
+  assert.equal(direct.stdout.toString(), "limit=64 blocked=1 ignored=1 ignored=0 ignored=0 fd=8 value=one two\n");
+  assert.deepEqual(sync([helper, client, "run", helper]), direct);
+});
+
+test("Ctrl-C reaches the command's process group", { timeout: 10000 }, async t => {
+  const { launch, start } = fixture(t);
+  await launch();
+  async function interrupt(command) {
+    const child = start(command, { detached: true });
+    const done = output(child);
+    await once(child.stdout, "data");
+    process.kill(-child.pid, "SIGINT");
+    return done;
+  }
+  const command = ["sh", "-c", "echo ready; exec sleep 30"];
+  const direct = await interrupt(command);
+  assert.equal(direct.signal, "SIGINT");
+  assert.deepEqual(await interrupt(run(...command)), direct);
+});
+
+test("a missing coordinator does not delay execution or add output", t => {
+  const { sync } = fixture(t);
+  const command = ["sh", "-c", "echo hello; echo error >&2; exit 19"];
+  assert.deepEqual(sync(run(...command)), sync(command));
+  for (const [file, code] of [["missing-command-for-jobbalancer-test", 127], ["./build", 126]]) {
+    const result = sync(run(file));
+    assert.equal(result.status, code);
+    assert.equal(result.stdout.length, 0);
+    assert.match(result.stderr.toString(), /^[^\n]+\n$/);
+  }
+});
+
+test("silence, unread requests and lost connections time out, but heartbeats keep a job waiting",
+  { timeout: 20000 }, async t => {
+    await Promise.all(["silent", "unread", "lost", "heartbeat"].map(async mode => {
+      const { path, start, sync } = fixture(t);
+      const sockets = new Set();
+      const server = createServer({ pauseOnConnect: mode === "unread" }, socket => {
+        sockets.add(socket);
+        if (mode === "lost") server.close();
+        socket.on("error", () => socket.destroy());
+        if (mode !== "unread") socket.once("data", () => {
+          if (mode === "lost") socket.end("wait\n");
+          if (mode === "heartbeat") {
+            const timer = setInterval(() => socket.write("wait\n"), 500);
+            socket.once("close", () => clearInterval(timer));
+            setTimeout(() => socket.end("go\n"), 10500);
+          }
+        });
+      });
+      t.after(() => {
+        for (const socket of sockets) socket.destroy();
+        server.close();
+      });
+      await once(server.listen(path), "listening");
+      const command = ["printf", "%s", "x".repeat(16000)];
+      const direct = sync(command);
+      const startTime = performance.now();
+      assert.deepEqual(await output(start(run(...command))), direct);
+      assert.equal(sockets.size, 1);
+      assert.ok(performance.now() - startTime >= (mode === "heartbeat" ? 10450 : 9900));
+    }));
+  });
+
+test("only one coordinator owns a private state directory and a stale socket is replaced", async t => {
+  const { launch, start, dir, path } = fixture(t);
+  const first = await launch();
+  assert.equal(statSync(dir).mode & 0o777, 0o700);
+  const duplicate = await output(start(coordinator));
+  assert.equal(duplicate.status, 1);
+  assert.equal(first.exitCode, null);
+  await stop(first);
+  assert.ok(statSync(path).isSocket());
+  await launch();
+});
+
+test("a queued command runs exactly once across a coordinator restart", { timeout: 15000 }, async t => {
+  const { dir, start, launch } = fixture(t);
+  const daemon = await launch();
+  await occupy(start);
+  const file = join(dir, "lines");
+  const child = start(run("sh", "-c", 'echo started >> "$1"', "append", file));
+  const done = output(child);
+  await delay(1200);
+  assert.ok(!existsSync(file));
+  await stop(daemon);
+  await delay(250);
+  assert.ok(!existsSync(file));
+  await launch();
+  assert.equal((await done).status, 0);
+  assert.equal(readFileSync(file, "utf8"), "started\n");
+});
+
+test("a running command continues exactly once when its coordinator dies", async t => {
+  const { dir, start, launch } = fixture(t);
+  const daemon = await launch();
+  const file = join(dir, "lines");
+  const child = start(run("sh", "-c", 'echo started >> "$1"; read line', "append", file));
+  const done = output(child);
+  await until(() => existsSync(file));
+  await stop(daemon);
+  child.stdin.end("finish\n");
+  assert.equal((await done).status, 0);
+  assert.equal(readFileSync(file, "utf8"), "started\n");
+});
