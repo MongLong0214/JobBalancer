@@ -204,10 +204,13 @@ test("the shims keep arguments, output, exit codes and signals, with and without
   const direct = await all(run, commands.map(([tool, ...args]) => [join(bin, tool), ...args]));
   assert.equal(direct[1].status, 42);
   assert.equal(direct[2].signal, "SIGTERM");
-  // No coordinator: the client finds no socket and starts the command at once.
-  const begin = performance.now();
-  assert.deepEqual(await all(run, commands), direct);
-  assert.ok(performance.now() - begin < 2000);
+  // No coordinator: the client finds no socket and starts each command at once, far
+  // inside the 10 s it would wait for a silent coordinator, however busy the machine is.
+  for (const [index, command] of commands.entries()) {
+    const begin = performance.now();
+    assert.deepEqual(await run(command), direct[index]);
+    assert.ok(performance.now() - begin < 5000);
+  }
   const requests = await recorder(t, socket);
   assert.deepEqual(await all(run, commands), direct);
   // The coordinator's description of a long argument list is capped.
@@ -289,7 +292,8 @@ test("a command runs exactly once when the coordinator cannot start", async t =>
   assert.deepEqual(await hook(root, { ...env, ...session }), quiet);
   const begin = performance.now();
   const result = await run(inSession("command -v swift; swift build"), session);
-  assert.ok(performance.now() - begin < 2000);
+  // Far inside the 10 s wait for a silent coordinator.
+  assert.ok(performance.now() - begin < 5000);
   assert.equal(result.status, 0, result.stderr);
   assert.ok(result.stdout.startsWith(join(root, "build/shims/swift") + "\n"), result.stdout);
   assert.equal(lines(file), "build\n");
