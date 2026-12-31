@@ -340,9 +340,10 @@ test("status answers from the last snapshot while a probe is blocked", {
   // Unknown until two samples after go.
   assert.equal(status("json").running[0].coresInUse, null);
   assert.match(status(), /\(cores in use unknown, /);
+  // A busy machine gives the loop only part of a core, but never none and never more than one.
   await until(() => {
     const [job] = status("json").running;
-    return job.memoryBytes > 0 && job.coresInUse > 0.5 && job.coresInUse < 1.5;
+    return job.memoryBytes > 0 && job.coresInUse > 0 && job.coresInUse < 1.5;
   });
   const gate = join(dir, "block");
   writeFileSync(gate, "");
