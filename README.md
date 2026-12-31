@@ -1,6 +1,9 @@
 # JobBalancer
 
-Status: scaffold — features below are planned and are not implemented yet.
+Status: early. On macOS, commands run through a queue with four fixed slots,
+`jobbalancer status` explains every wait, and a Claude Code plugin sends heavy
+commands to the queue. Dynamic allocation, the Codex integration and the paired
+comparison are not done yet.
 
 ## Target features
 
@@ -33,6 +36,31 @@ Requirements:
 
 Target features become usable only after the corresponding slice is implemented and
 verified against its seeded issue and milestone acceptance criteria.
+
+## Claude Code plugin
+
+Install it from the repository, or give the path of a checkout instead:
+
+```sh
+claude plugin install jobbalancer --marketplace MongLong0214/JobBalancer
+```
+
+`claude --plugin-dir <checkout>` loads it for one session only. The plugin needs
+Node 20+ on PATH and, on macOS, the Command Line Tools. When a session starts it
+builds the client if needed, starts the coordinator and puts `build/shims` first
+in PATH. The command text does not change, so permission rules and prompts
+decide as before. A queued command waits for a slot, then the shim runs the real
+tool in its place. If any part fails, commands run directly.
+
+Queued, by the first argument that does not start with `-` or `+`:
+`swift build` and `test`; `cargo build`, `b`, `test`, `t`, `check`, `c`, `clippy`,
+`bench`, `doc`, `install` and `nextest`; `go build`, `test` and `install`. Also
+`xcodebuild`, `ninja` and `ffmpeg`, except version, help and listing queries.
+
+Not queued: commands given by absolute path, commands in Claude Code's sandbox
+(it blocks Unix sockets), and `make`, `npm`, `python`, `swift run` and
+`cargo run`, which can be servers that never end. `jobbalancer status` works in
+a session.
 
 ## Benchmark (macOS, Node 20+, clang)
 

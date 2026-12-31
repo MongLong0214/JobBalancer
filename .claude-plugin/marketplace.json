@@ -1,0 +1,15 @@
+{
+  "name": "jobbalancer",
+  "description": "JobBalancer for Claude Code.",
+  "owner": {
+    "name": "MongLong0214",
+    "url": "https://github.com/MongLong0214"
+  },
+  "plugins": [
+    {
+      "name": "jobbalancer",
+      "source": "./",
+      "description": "Queues the heavy builds, tests and encodes that Claude Code starts, so they share the machine's cores and memory."
+    }
+  ]
+}

@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
@@ -128,6 +129,74 @@ static void await_go(char **argv) {
     }
 }
 
+static int listed(const char *word, const char *const *list) {
+    for (; *list; ++list)
+        if (!strcmp(word, *list)) return 1;
+    return 0;
+}
+
+// make, npm, python, swift run and cargo run are deliberately not queued: they can
+// be servers that never end and would hold a place for ever.
+static int heavy(const char *tool, char **argv) {
+    static const char *const swift[] = {"build", "test", NULL};
+    static const char *const cargo[] = {
+        "build", "b", "test", "t", "check", "c", "clippy", "bench", "doc", "install", "nextest", NULL};
+    static const char *const go[] = {"build", "test", "install", NULL};
+    static const char *const queries[] = {
+        "-version", "--version", "-list", "-showsdks", "-showBuildSettings", "-h", "-help", "--help",
+        "-?", "-L", "-buildconf", "-formats", "-muxers", "-demuxers", "-devices", "-codecs",
+        "-decoders", "-encoders", "-bsfs", "-protocols", "-filters", "-pix_fmts", "-layouts",
+        "-sample_fmts", "-dispositions", "-colors", "-sources", "-sinks", "-hwaccels", NULL};
+    const char *const *commands = !strcmp(tool, "swift") ? swift
+        : !strcmp(tool, "cargo") ? cargo : !strcmp(tool, "go") ? go : NULL;
+    if (commands) {
+        for (char **arg = argv + 1; *arg; ++arg)
+            if (**arg != '-' && **arg != '+') return listed(*arg, commands);
+        return 0;
+    }
+    if (strcmp(tool, "xcodebuild") && strcmp(tool, "ninja") && strcmp(tool, "ffmpeg")) return 0;
+    for (char **arg = argv + 1; *arg; ++arg)
+        if (listed(*arg, queries)) return 0;
+    return 1;
+}
+
+// The first executable of this name in PATH whose real path is not a file named
+// jobbalancer, so neither this link nor a second installation is chosen.
+static char *find(const char *name) {
+    const char *dir = getenv("PATH");
+    if (!dir) dir = "/usr/bin:/bin";
+    for (;;) {
+        size_t length = strcspn(dir, ":"), size = length + strlen(name) + 3;
+        char *path = malloc(size), *real = NULL;
+        struct stat info;
+        if (path && snprintf(path, size, "%.*s/%s", length ? (int)length : 1, length ? dir : ".", name) > 0 &&
+            !stat(path, &info) && S_ISREG(info.st_mode) && !access(path, X_OK) &&
+            (real = realpath(path, NULL))) {
+            const char *base = strrchr(real, '/');
+            int ours = !strcmp(base ? base + 1 : real, "jobbalancer");
+            free(real);
+            if (!ours) return path;
+        }
+        free(path);
+        if (!dir[length]) return NULL;
+        dir += length + 1;
+    }
+}
+
+// Run as the tool this link is named after, with the arguments unchanged.
+static int shim(const char *name, char **argv) {
+    char *path = find(name);
+    if (!path) {
+        fprintf(stderr, "%s: command not found\n", name);
+        return 127;
+    }
+    if (heavy(name, argv)) await_go(argv);
+    execv(path, argv);
+    int error = errno;
+    fprintf(stderr, "%s: %s\n", name, strerror(error));
+    return error == ENOENT ? 127 : 126;
+}
+
 static int status(int json) {
     int64_t deadline = now_ms() + TIMEOUT_MS;
     int fd = dial(deadline);
@@ -159,6 +228,10 @@ static int usage(void) {
 }
 
 int main(int argc, char **argv) {
+    if (argc < 1) return usage();
+    const char *name = strrchr(argv[0], '/');
+    name = name ? name + 1 : argv[0];
+    if (strcmp(name, "jobbalancer")) return shim(name, argv);
     if (argc >= 2 && !strcmp(argv[1], "status")) {
         if (argc == 2) return status(0);
         if (argc == 3 && !strcmp(argv[2], "--json")) return status(1);

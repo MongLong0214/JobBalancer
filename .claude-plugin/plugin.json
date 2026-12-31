@@ -1,0 +1,11 @@
+{
+  "name": "jobbalancer",
+  "version": "0.1.0",
+  "description": "Queues the heavy builds, tests and encodes that Claude Code starts, so they share the machine's cores and memory.",
+  "author": {
+    "name": "MongLong0214",
+    "url": "https://github.com/MongLong0214"
+  },
+  "homepage": "https://github.com/MongLong0214/JobBalancer#readme",
+  "repository": "https://github.com/MongLong0214/JobBalancer"
+}
